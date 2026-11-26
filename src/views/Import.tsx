@@ -74,9 +74,10 @@ export default function Import({ snapshotDate, setSnapshotDate, compact }: {
     setLast(m)
   }
 
-  async function batch(kind: Kind, filename: string, rows: number) {
+  async function batch(kind: Kind, filename: string, rows: number,
+    status: 'committed' | 'pending' = 'committed') {
     const { data, error } = await supabase.from('import_batches')
-      .insert({ source: kind, filename, snapshot_date: snapshotDate, row_count: rows, status: 'committed' })
+      .insert({ source: kind, filename, snapshot_date: snapshotDate, row_count: rows, status })
       .select('batch_id').single()
     if (error) throw new Error(error.message)
     return data.batch_id as string
@@ -148,10 +149,28 @@ export default function Import({ snapshotDate, setSnapshotDate, compact }: {
       const usable = stock.filter((s) => have.has(s.mat_code))
       const missing = [...new Set(stock.filter((s) => !have.has(s.mat_code)).map((s) => s.mat_code))]
 
-      const bid = await batch(kind, filename, usable.length)
-      await upsertChunked('stock_snapshots',
-        usable.map((s) => ({ ...s, batch_id: bid, snapshot_date: snapshotDate })),
-        'snapshot_date,plant_code,mat_code', tick)
+      // อัปแบบ "รอตรวจ" ก่อน เข้าครบแล้วค่อยลบของรอบก่อนและตั้งเป็นสำเร็จ
+      // ถ้าพังกลางทาง ข้อมูลรอบก่อนของวันเดียวกันยังอยู่ และงานประจำวันจะไม่ขึ้นเครื่องหมายถูก
+      const bid = await batch(kind, filename, usable.length, 'pending')
+      try {
+        await upsertChunked('stock_snapshots',
+          usable.map((s) => ({ ...s, batch_id: bid, snapshot_date: snapshotDate })),
+          'snapshot_date,plant_code,mat_code', tick)
+      } catch (e) {
+        await supabase.from('import_batches').update({ status: 'failed' }).eq('batch_id', bid)
+        throw new Error(`${e instanceof Error ? e.message : String(e)}\n` +
+          'ข้อมูลยังไม่ครบ อย่าเพิ่งคำนวณ — กดอัปไฟล์เดิมอีกครั้ง ระบบจะเขียนต่อให้ครบ')
+      }
+
+      setProgress('ตรวจว่าข้อมูลเข้าครบ…')
+      const { data: fin, error: finErr } = await supabase.rpc('stock_import_finish', {
+        p_batch: bid, p_expected: usable.length,
+      })
+      if (finErr) throw new Error(finErr.message)
+      const f = fin as { ok: boolean; saved: number; expected?: number; purged?: number }
+      if (!f.ok) {
+        throw new Error(`ข้อมูลเข้าไม่ครบ ${f.saved}/${f.expected} แถว — อย่าเพิ่งคำนวณ กดอัปไฟล์เดิมอีกครั้ง`)
+      }
 
       const classLine = Object.entries(byClass)
         .sort(([a], [b]) => a.localeCompare(b))
@@ -159,7 +178,8 @@ export default function Import({ snapshotDate, setSnapshotDate, compact }: {
         .join(' · ')
 
       say(kind, missing.length === 0, [
-        `นำเข้า ${usable.length} แถว จาก ${stations.length} สาขา`,
+        `นำเข้า ${f.saved} แถว จาก ${stations.length} สาขา — ตรวจแล้วครบ`,
+        f.purged ? `ลบข้อมูลรอบก่อนของวันเดียวกัน ${f.purged} แถว` : '',
         `แยกตามคลาส: ${classLine}`,
         skipped ? `ข้ามแถวว่าง ${skipped} แถว` : '',
         missing.length ? `ข้าม ${missing.length} SKU ที่ยังไม่มีใน Master Item: ${missing.slice(0, 6).join(', ')}${missing.length > 6 ? '…' : ''}` : '',
