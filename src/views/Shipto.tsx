@@ -73,6 +73,7 @@ export default function Shipto() {
   const [oPicked, setOPicked] = useState<Set<number>>(new Set())
   const [po, setPo] = useState<Record<number, string>>({})
   const [askCancel, setAskCancel] = useState(false)
+  const [askRow, setAskRow] = useState<number | null>(null)
 
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
@@ -205,14 +206,14 @@ export default function Shipto() {
     await loadOrders(vid)
   }
 
-  async function cancelOrders() {
-    if (vid === null || oPicked.size === 0) return
-    setBusy(true); setErr(''); setAskCancel(false)
-    const { data, error } = await supabase.rpc('shipto_cancel', { p_ids: [...oPicked] })
+  async function cancelOrders(ids: number[] = [...oPicked]) {
+    if (vid === null || ids.length === 0) return
+    setBusy(true); setErr(''); setAskCancel(false); setAskRow(null)
+    const { data, error } = await supabase.rpc('shipto_cancel', { p_ids: ids })
     setBusy(false)
     if (error) { setErr(error.message); return }
-    setMsg(`ยกเลิกแล้ว ${(data as number | null) ?? 0} ใบ — เลิกนับเป็นของกำลังมา`)
-    setOPicked(new Set())
+    setMsg(`ยกเลิกแล้ว ${(data as number | null) ?? 0} ใบ — เลิกนับเป็นของกำลังมา คำนวณใหม่ได้เลย`)
+    const n = new Set(oPicked); ids.forEach((id) => n.delete(id)); setOPicked(n)
     await loadOrders(vid)
   }
 
@@ -345,21 +346,27 @@ export default function Shipto() {
                 <button className="btn ghost" onClick={exportOrders}>
                   ดาวน์โหลด{oPicked.size ? ` ${oPicked.size} ใบ` : 'ทั้งหมด'}
                 </button>
-                {oPicked.size > 0 && (askCancel ? (
+                {askCancel && oPicked.size > 0 ? (
                   <>
                     <button className="btn ghost" onClick={() => setAskCancel(false)}>ไม่ยกเลิก</button>
-                    <button className="btn" style={{ background: 'var(--alarm)' }} onClick={cancelOrders} disabled={busy}>
+                    <button className="btn" style={{ background: 'var(--alarm)' }}
+                      onClick={() => cancelOrders()} disabled={busy}>
                       ยืนยันยกเลิก {oPicked.size} ใบ
                     </button>
                   </>
                 ) : (
                   <>
-                    <button className="btn ghost" onClick={() => setAskCancel(true)}>ยกเลิก {oPicked.size} ใบ</button>
-                    <button className="btn" onClick={closeOrders} disabled={busy}>
-                      ออก PO แล้ว ปิด {oPicked.size} ใบ
+                    <button className="btn ghost" onClick={() => setAskCancel(true)}
+                      disabled={oPicked.size === 0}
+                      title={oPicked.size === 0 ? 'ติ๊กใบที่จะยกเลิกก่อน' : undefined}>
+                      ยกเลิก{oPicked.size ? ` ${oPicked.size} ใบ` : 'ที่ติ๊ก'}
+                    </button>
+                    <button className="btn" onClick={closeOrders} disabled={busy || oPicked.size === 0}
+                      title={oPicked.size === 0 ? 'ติ๊กใบที่ออก PO แล้วก่อน' : undefined}>
+                      ออก PO แล้ว ปิด{oPicked.size ? ` ${oPicked.size} ใบ` : 'ใบที่ติ๊ก'}
                     </button>
                   </>
-                ))}
+                )}
               </div>
             )}
           </div>
@@ -381,6 +388,7 @@ export default function Shipto() {
                     <th className="num">ลัง</th><th className="num">ลิตร</th>
                     <th className="num">DOH</th><th className="num">ยืนยันเมื่อ</th>
                     <th style={{ width: 150 }}>เลข PO</th>
+                    <th style={{ width: 96 }}></th>
                   </tr>
                 </thead>
                 <tbody>
@@ -426,6 +434,20 @@ export default function Shipto() {
                               setPo({ ...po, [o.id]: e.target.value })
                               if (e.target.value && !oPicked.has(o.id)) setOPicked(new Set(oPicked).add(o.id))
                             }} />
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          {askRow === o.id ? (
+                            <span className="row" style={{ gap: 4, justifyContent: 'flex-end' }}>
+                              <button className="btn" disabled={busy}
+                                style={{ padding: '2px 10px', background: 'var(--alarm)' }}
+                                onClick={() => cancelOrders([o.id])}>ยืนยัน</button>
+                              <button className="btn ghost" style={{ padding: '2px 8px' }}
+                                onClick={() => setAskRow(null)}>ไม่</button>
+                            </span>
+                          ) : (
+                            <button className="btn ghost" style={{ padding: '2px 10px' }}
+                              onClick={() => setAskRow(o.id)}>ยกเลิก</button>
+                          )}
                         </td>
                       </tr>
                     )
