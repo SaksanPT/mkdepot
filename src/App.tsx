@@ -11,6 +11,8 @@ import Transfers from './views/Transfers'
 import TransfersB from './views/TransfersB'
 import ManualTransfer from './views/ManualTransfer'
 import Shipto from './views/Shipto'
+import StationOrder from './views/StationOrder'
+import StationOrders from './views/StationOrders'
 import Depot from './views/Depot'
 import Receiving from './views/Receiving'
 import Shortage from './views/Shortage'
@@ -46,7 +48,7 @@ function saveTab(tab: string, back: boolean) {
 type VTDoc = Document & {
   startViewTransition?: (cb: () => void) => { finished: Promise<void> }
 }
-type Tab = 'home' | 'daily' | 'import' | 'run' | 'transfer' | 'transferB' | 'manual' | 'shipto' | 'receiving'
+type Tab = 'home' | 'daily' | 'import' | 'run' | 'transfer' | 'transferB' | 'manual' | 'shipto' | 'sorder' | 'receiving'
   | 'shortage' | 'classprep' | 'groups' | 'depot' | 'kpi' | 'settings' | 'users'
 
 /** ตัวกรองที่ส่งข้ามหน้าได้ เช่นกดตัวเลขในหน้าภาพรวมแล้วเด้งไปหน้าของขาด */
@@ -54,7 +56,19 @@ export interface Preset { kind?: string; name?: string }
 interface Me { username: string; role: 'staff' | 'admin'; is_active: boolean }
 interface Item { id: Tab; label: string; step?: string }
 
+/** ลิงก์ …/#order เปิดหน้าสั่งสินค้าของสถานีได้เลย ไม่ต้องล็อกอิน
+ *  นอกนั้นเข้าแอปหลังบ้านตามปกติ */
 export default function App() {
+  const [order, setOrder] = useState(() => window.location.hash.startsWith('#order'))
+  useEffect(() => {
+    const on = () => setOrder(window.location.hash.startsWith('#order'))
+    window.addEventListener('hashchange', on)
+    return () => window.removeEventListener('hashchange', on)
+  }, [])
+  return order ? <StationOrder /> : <MainApp />
+}
+
+function MainApp() {
   const [session, setSession] = useState<Session | null>(null)
   const [me, setMe] = useState<Me | null>(null)
   const [ready, setReady] = useState(false)
@@ -147,6 +161,7 @@ export default function App() {
         { id: 'transferB', step: '4', label: 'โอนข้ามคลาส' },
         { id: 'manual', label: 'โอนกำหนดเอง' },
         { id: 'shipto', label: 'Shipto สั่งตรง' },
+        { id: 'sorder', label: 'ใบสั่งจากสถานี' },
       ],
     },
     {
@@ -180,6 +195,7 @@ export default function App() {
     transfer: <path d="M7 7h11l-3-3m3 13H7l3 3" />,
     transferB: <path d="M4 8.5 12 4l8 4.5v7L12 20l-8-4.5z M4 8.5 12 13l8-4.5M12 13v7" />,
     manual: <path d="M12 5v14M5 12h14" />,
+    sorder: <><path d="M6 3h9l4 4v14H6z M15 3v4h4" /><path d="M9 12h6M9 16h4" /></>,
     shipto: <><path d="M3.5 7.5 9 5l5.5 2.5v6L9 16l-5.5-2.5z M3.5 7.5 9 10l5.5-2.5M9 10v6" /><path d="M15 17h6m0 0-2.5-2.5M21 17l-2.5 2.5" /></>,
     shortage: <path d="M12 8v5m0 3.5h.01M10.3 3.9 2.6 17.1A1.6 1.6 0 0 0 4 19.5h16a1.6 1.6 0 0 0 1.4-2.4L13.7 3.9a1.6 1.6 0 0 0-2.8 0Z" />,
     receiving: <><path d="M3 7h10v9H3zM13 10h4l3 3v3h-7z" /><circle cx="7" cy="18" r="1.6" /><circle cx="17" cy="18" r="1.6" /></>,
@@ -281,6 +297,7 @@ export default function App() {
           {tab === 'transferB' && <TransfersB snapshotDate={snapshotDate} />}
           {tab === 'manual' && <ManualTransfer />}
           {tab === 'shipto' && <Shipto />}
+          {tab === 'sorder' && <StationOrders />}
           {tab === 'shortage' && <Shortage preset={preset} />}
           {tab === 'receiving' && <Receiving />}
           {tab === 'depot' && <Depot />}
