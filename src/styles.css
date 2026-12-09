@@ -1069,3 +1069,9 @@ input.so-qty:not(:placeholder-shown) { border-color: var(--brand); font-weight: 
   .card, .fold { break-inside: avoid; }
   .page, .page > * { animation: none; opacity: 1; filter: none; }
 }
+
+/* ── แดชบอร์ดผู้บริหาร (#exec) ─────────────────────────────────────── */
+.so-wrap.ex-wrap { max-width: 1440px; }
+.ex-page { padding: 4px 6px 0; }
+.ex-dialog { width: min(1000px, 100%); }
+.ex-dialog .tw table { font-size: 13px; }
