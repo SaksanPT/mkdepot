@@ -268,7 +268,7 @@ body::after {
 
 /* เนื้อหา */
 .main { overflow-y: auto; padding: 14px 18px 70px 10px; }
-.main > .page { max-width: 1200px; }
+.main > .page { max-width: none; }
 
 /* ── การเคลื่อนไหวของเนื้อหา ─────────────────────────────────────── */
 
