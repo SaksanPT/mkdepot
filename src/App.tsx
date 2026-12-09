@@ -14,6 +14,7 @@ import Shipto from './views/Shipto'
 import StationOrder from './views/StationOrder'
 import StationOrders from './views/StationOrders'
 import PtfOrders from './views/PtfOrders'
+import ExecDashboard from './views/ExecDashboard'
 import Depot from './views/Depot'
 import Receiving from './views/Receiving'
 import Shortage from './views/Shortage'
@@ -57,16 +58,23 @@ export interface Preset { kind?: string; name?: string }
 interface Me { username: string; role: 'staff' | 'admin'; is_active: boolean }
 interface Item { id: Tab; label: string; step?: string }
 
-/** ลิงก์ …/#order เปิดหน้าสั่งสินค้าของสถานีได้เลย ไม่ต้องล็อกอิน
+/** ลิงก์ที่เปิดได้โดยไม่ต้องล็อกอิน
+ *    …/#order          หน้าสั่งสินค้าของสถานี (PTC OLP / PTF)
+ *    …/#exec=<รหัส>    แดชบอร์ดผู้บริหาร
  *  นอกนั้นเข้าแอปหลังบ้านตามปกติ */
+type Mode = 'order' | 'exec' | 'main'
+const modeOf = (): Mode => {
+  const h = window.location.hash
+  return h.startsWith('#order') ? 'order' : h.startsWith('#exec') ? 'exec' : 'main'
+}
 export default function App() {
-  const [order, setOrder] = useState(() => window.location.hash.startsWith('#order'))
+  const [mode, setMode] = useState<Mode>(modeOf)
   useEffect(() => {
-    const on = () => setOrder(window.location.hash.startsWith('#order'))
+    const on = () => setMode(modeOf())
     window.addEventListener('hashchange', on)
     return () => window.removeEventListener('hashchange', on)
   }, [])
-  return order ? <StationOrder /> : <MainApp />
+  return mode === 'order' ? <StationOrder /> : mode === 'exec' ? <ExecDashboard /> : <MainApp />
 }
 
 function MainApp() {
