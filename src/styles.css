@@ -917,6 +917,10 @@ input.so-qty:not(:placeholder-shown) { border-color: var(--brand); font-weight: 
   border: 1px solid var(--alarm-line);
 }
 .so-warn strong { display: block; margin-bottom: 4px; color: var(--red); }
+.so-warn.soft { background: var(--amber-w); color: #6b5218; border-color: var(--oil-line); }
+.so-warn.soft strong { color: var(--amber); }
+/* สั่งมากกว่าที่คลังมี */
+.so-short { color: var(--amber); font-weight: 700; background: var(--amber-w); padding: 2px 8px; border-radius: 8px; }
 .so-list { border-top: 1px solid var(--rule); margin-top: 6px; padding-top: 8px; font-size: 13.5px; max-height: 240px; overflow: auto; }
 
 @media (max-width: 720px) {
