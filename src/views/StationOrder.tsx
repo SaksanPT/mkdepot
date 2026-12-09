@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { supabase } from '../lib/supabase'
 import { Picker, type Option } from './ui'
 
@@ -99,6 +100,15 @@ export default function StationOrder() {
   })), [stations])
   const station = stations.find((s) => s.plant_code === plant)
 
+  /** เลือกสถานี — ช่องค้นหาเลื่อนจากกลางจอไปมุมขวาบนแบบมอร์ฟ (เบราว์เซอร์ที่รองรับ) */
+  function choose(v: string) {
+    const go = () => setPlant(v)
+    const doc = document as Document & { startViewTransition?: (cb: () => void) => unknown }
+    if (!plant && doc.startViewTransition && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      doc.startViewTransition(() => flushSync(go))
+    } else go()
+  }
+
   const picked = useMemo(() => items.filter((it) => (qty[it.mat_code] ?? 0) > 0), [items, qty])
   const pickedKey = picked.map((p) => p.mat_code).sort().join(',')
 
@@ -165,21 +175,30 @@ export default function StationOrder() {
             <div className="hint" style={{ margin: 0 }}>คลังแม่กลอง · สำหรับสถานี</div>
           </div>
         </div>
-        <div className="so-pick">
-          <span className="hint" style={{ margin: 0 }}>สถานี</span>
-          <Picker options={options} value={plant} onChange={setPlant} width={340}
-            placeholder="พิมพ์ชื่อหรือรหัสสถานี" />
-        </div>
+        {plant && (
+          <div className="so-pick">
+            <span className="hint" style={{ margin: 0 }}>สถานี</span>
+            <div className="so-picker">
+              <Picker options={options} value={plant} onChange={choose} width={340}
+                placeholder="พิมพ์ชื่อหรือรหัสสถานี" />
+            </div>
+          </div>
+        )}
       </header>
 
       {err && <div className="note bad" style={{ marginBottom: 12 }}>{err}</div>}
       {msg && <div className="note good" style={{ marginBottom: 12 }}>{msg}</div>}
 
       {!plant && (
-        <div className="card so-empty">
-          <h3>เลือกสถานีก่อน</h3>
-          <p className="hint" style={{ margin: 0 }}>พิมพ์ชื่อสถานีหรือรหัสในช่องด้านบน แล้วเลือกจากรายการ</p>
-        </div>
+        <section className="so-hero" aria-labelledby="so-hero-title">
+          <h3 id="so-hero-title">เลือกสถานีของคุณ</h3>
+          <p className="hint">พิมพ์ชื่อหรือรหัสสถานี เช่น เขาย้อย หรือ S196 แล้วเลือกจากรายการ</p>
+          <div className="so-picker big">
+            <Picker options={options} value={plant} onChange={choose} width={560}
+              placeholder="ค้นหาสถานี…" />
+          </div>
+          <p className="hint" style={{ marginTop: 14 }}>{stations.length ? `${stations.length} สถานี` : 'กำลังโหลดรายชื่อสถานี…'}</p>
+        </section>
       )}
 
       {plant && station && (
