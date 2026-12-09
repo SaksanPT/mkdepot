@@ -1,457 +1,477 @@
 import { Fragment, useEffect, useMemo, useState } from 'react'
-import * as XLSX from 'xlsx'
+import { flushSync } from 'react-dom'
 import { supabase } from '../lib/supabase'
+import { Picker, type Option } from './ui'
 
 /* ────────────────────────────────────────────────────────────────────
-   ใบสั่งจากสถานี — หน้าคลัง
-   รอเปิด PO: แก้จำนวน → ออกไฟล์ PO → ใส่เลข PO แล้วยืนยัน
-   รอจัดส่ง: ติ๊กจัดส่งแล้ว (เกิน 7 วันนับจากเปิด PO ระบบถือว่าจัดส่งแล้วเอง)
-   ใบที่เปิด PO แล้วถูกนับเป็นของกำลังมาในการคำนวณเติมรายวัน
+   สั่งสินค้า — หน้าสำหรับสถานี (เปิดจากลิงก์ ไม่ต้องล็อกอิน)
+   เลือกสถานี → กรอกจำนวนชิ้น → ดู DOH หลังสั่ง → สั่ง → ติดตามสถานะ
                                                                       */
 
-interface Order {
-  id: number; plant_code: string; branch_name: string; shipto_name: string
-  status: string; status_eff: string; note: string | null
-  created_at: string; po_no: string | null; po_at: string | null
-  delivered_eff: string | null; cancelled_at: string | null; cancel_reason: string | null
+interface Station { plant_code: string; branch_name: string; district: string | null; province: string | null }
+interface Item {
+  mat_code: string; item_name: string; class_fix: string | null; is_booster: boolean
+  stock_pcs: number; spd: number; sales_30: number; doh: number | null
+  pending_qty: number; snapshot_date: string
+  /** ของในคลังจากไฟล์ WMS ล่าสุด · null = ไม่มีข้อมูล */
+  depot_qty: number | null; depot_date: string | null
 }
-interface Line {
-  id: number; order_id: number; mat_code: string; qty_req: number; qty: number
-  class_fix: string | null; stock_pcs: number | null; spd: number | null
-  doh_before: number | null; doh_after: number | null
-  items: { template_descr: string | null; desc_th: string | null; uom: string | null; exclude_from_template: boolean | null } | null
+interface Near {
+  mat_code: string; plant_code: string; branch_name: string
+  stock_pcs: number; spd: number; doh: number | null; over_40: number
+}
+interface HLine { mat_code: string; item_name: string; class_fix: string | null; qty_req: number; qty: number }
+interface Hist {
+  id: number; created_at: string; status: string; po_no: string | null; po_at: string | null
+  delivered_at: string | null; note: string | null; cancel_reason: string | null; lines: HLine[] | null
 }
 
-type Tab = 'รอเปิดPO' | 'รอจัดส่ง' | 'จัดส่งแล้ว' | 'ยกเลิก'
-const TABS: [Tab, string][] = [
-  ['รอเปิดPO', 'รอเปิด PO'], ['รอจัดส่ง', 'รอจัดส่ง'], ['จัดส่งแล้ว', 'จัดส่งแล้ว'], ['ยกเลิก', 'ยกเลิก'],
-]
 const DOH_MAX = 40
+const KEY = 'mkdepot.order.station'
+type Filter = 'all' | 'A' | 'B' | 'C' | 'mine'
 
 const n0 = (v: number | null | undefined) => (v ?? 0).toLocaleString('th-TH', { maximumFractionDigits: 0 })
 const n1 = (v: number | null | undefined) =>
   v === null || v === undefined ? '—' : v.toLocaleString('th-TH', { maximumFractionDigits: 1 })
 const cls = (c: string | null) => (c ? c.replace('Class ', '') : '')
 const clsKey = (c: string | null) => (c === 'Class A' ? 'a' : c === 'Class B' ? 'b' : c === 'Class C' ? 'c' : 'x')
-const name = (l: Line) => l.items?.template_descr ?? l.items?.desc_th ?? l.mat_code
-const when = (iso: string | null) => iso ? new Date(iso).toLocaleString('th-TH', {
+const when = (iso: string) => new Date(iso).toLocaleString('th-TH', {
   day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
-}) : '—'
-const daysSince = (iso: string | null) => iso ? Math.floor((Date.now() - new Date(iso).getTime()) / 86400000) : 0
-const todayISO = () => {
-  const d = new Date()
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-}
-const afterOf = (l: Line, q: number) => (l.spd && l.spd > 0 ? ((l.stock_pcs ?? 0) + q) / l.spd : null)
+})
+/** DOH หลังสั่ง · null = ไม่มียอดขาย คำนวณไม่ได้ */
+const dohAfter = (it: Item, q: number) => (it.spd > 0 ? (it.stock_pcs + q) / it.spd : null)
+const overDoh = (it: Item, q: number) => q > 0 && (it.spd <= 0 || (dohAfter(it, q) ?? 0) > DOH_MAX)
 
-export default function StationOrders() {
-  const [tab, setTab] = useState<Tab>('รอเปิดPO')
-  const [orders, setOrders] = useState<Order[]>([])
-  const [lines, setLines] = useState<Line[]>([])
-  const [counts, setCounts] = useState<Record<string, number>>({})
-  const [picked, setPicked] = useState<Set<number>>(new Set())
-  const [open, setOpen] = useState<Set<number>>(new Set())
-  const [po, setPo] = useState<Record<number, string>>({})
-  const [edit, setEdit] = useState<Record<number, string>>({})
-  const [shipDate, setShipDate] = useState(todayISO())
-  const [askCancel, setAskCancel] = useState(false)
-  const [reason, setReason] = useState('')
+const STATUS_TONE: Record<string, string> = {
+  'รอเปิดPO': 'oil', 'รอจัดส่ง': 'blue', 'จัดส่งแล้ว': 'ok', 'ยกเลิก': '',
+}
+const STATUS_TEXT: Record<string, string> = {
+  'รอเปิดPO': 'รอเปิด PO', 'รอจัดส่ง': 'เปิด PO แล้ว รอจัดส่ง', 'จัดส่งแล้ว': 'จัดส่งเสร็จ', 'ยกเลิก': 'ยกเลิก',
+}
+
+function load(): string {
+  try { return localStorage.getItem(KEY) ?? '' } catch { return '' }
+}
+function save(v: string) {
+  try { localStorage.setItem(KEY, v) } catch { /* เบราว์เซอร์ไม่ให้เก็บ ก็ไม่เป็นไร */ }
+}
+
+export default function StationOrder() {
+  const [stations, setStations] = useState<Station[]>([])
+  const [plant, setPlant] = useState(load)
+  const [items, setItems] = useState<Item[]>([])
+  const [qty, setQty] = useState<Record<string, number>>({})
+  const [note, setNote] = useState('')
+  const [filter, setFilter] = useState<Filter>('all')
+  const [q, setQ] = useState('')
+  const [near, setNear] = useState<Near[]>([])
+  const [hist, setHist] = useState<Hist[]>([])
+  const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const [msg, setMsg] = useState('')
-  const [copied, setCopied] = useState(false)
-  const [depot, setDepot] = useState<{ date: string | null; qty: Map<string, number> }>({ date: null, qty: new Map() })
 
-  const link = `${window.location.origin}${window.location.pathname}#order`
-
-  useEffect(() => { void load() }, [tab])
-
-  async function load() {
-    setErr(''); setPicked(new Set()); setAskCancel(false)
-    const since = new Date(Date.now() - 60 * 86400000).toISOString()
-    const done = tab === 'จัดส่งแล้ว' || tab === 'ยกเลิก'
-    let qy = supabase.from('v_station_orders').select('*').eq('status_eff', tab)
-      .order('created_at', { ascending: !done })
-    if (done) qy = qy.gte('created_at', since)
-    const [o, c] = await Promise.all([
-      qy.limit(500),
-      supabase.from('v_station_orders').select('status_eff').in('status_eff', ['รอเปิดPO', 'รอจัดส่ง']),
-    ])
-    if (o.error) { setErr(o.error.message); return }
-    const list = (o.data ?? []) as Order[]
-    setOrders(list)
-    const cc: Record<string, number> = {}
-    ;((c.data ?? []) as { status_eff: string }[]).forEach((r) => { cc[r.status_eff] = (cc[r.status_eff] ?? 0) + 1 })
-    setCounts(cc)
-    if (list.length === 0) { setLines([]); return }
-    const l = await supabase.from('station_order_lines')
-      .select('id, order_id, mat_code, qty_req, qty, class_fix, stock_pcs, spd, doh_before, doh_after, items(template_descr, desc_th, uom, exclude_from_template)')
-      .in('order_id', list.map((x) => x.id)).order('id')
-    if (l.error) { setErr(l.error.message); return }
-    const ls = (l.data ?? []) as unknown as Line[]
-    setLines(ls)
-    // ของในคลังจากไฟล์ WMS ล่าสุด ไว้ดูตอนแก้จำนวน
-    const last = await supabase.from('depot_stock').select('snapshot_date')
-      .order('snapshot_date', { ascending: false }).limit(1)
-    const dd = (last.data?.[0] as { snapshot_date: string } | undefined)?.snapshot_date ?? null
-    if (dd) {
-      const ds = await supabase.from('depot_stock').select('mat_code, qty_pcs')
-        .eq('snapshot_date', dd).in('mat_code', [...new Set(ls.map((x) => x.mat_code))])
-      setDepot({ date: dd, qty: new Map(((ds.data ?? []) as { mat_code: string; qty_pcs: number }[]).map((r) => [r.mat_code, r.qty_pcs])) })
-    } else setDepot({ date: null, qty: new Map() })
-    if (tab === 'รอเปิดPO') setOpen(new Set(list.map((x) => x.id)))
-  }
-
-  const byOrder = useMemo(() => {
-    const m = new Map<number, Line[]>()
-    lines.forEach((l) => m.set(l.order_id, [...(m.get(l.order_id) ?? []), l]))
-    return m
-  }, [lines])
-
-  function toggle<T>(set: Set<T>, k: T, fn: (s: Set<T>) => void) {
-    const n = new Set(set); if (n.has(k)) n.delete(k); else n.add(k); fn(n)
-  }
-
-  async function saveQty(l: Line) {
-    const raw = edit[l.id]
-    if (raw === undefined) return
-    const q = Math.max(0, Math.floor(Number(raw) || 0))
-    if (q === l.qty) { setEdit((e) => { const n = { ...e }; delete n[l.id]; return n }); return }
-    const { error } = await supabase.rpc('so_update_qty', { p_line_id: l.id, p_qty: q })
-    if (error) { setErr(error.message); return }
-    setLines((ls) => ls.map((x) => x.id === l.id ? { ...x, qty: q, doh_after: afterOf(x, q) } : x))
-    setEdit((e) => { const n = { ...e }; delete n[l.id]; return n })
-  }
-
-  async function openPo() {
-    const items = [...picked].map((id) => ({ id, po_no: (po[id] ?? '').trim() }))
-    if (!items.length) return
-    setBusy(true); setErr('')
-    const { data, error } = await supabase.rpc('so_open_po', { p_items: items })
-    setBusy(false)
-    if (error) { setErr(error.message); return }
-    const noPo = items.filter((i) => !i.po_no).length
-    setMsg(`เปิด PO แล้ว ${(data as number) ?? 0} ใบ — สถานีเห็นสถานะ "เปิด PO แล้ว รอจัดส่ง" และนับเป็นของกำลังมาในการคำนวณเติมแล้ว` +
-      (noPo ? ` · ${noPo} ใบไม่ได้ใส่เลข PO` : ''))
-    await load()
-  }
-
-  async function deliver() {
-    if (!picked.size) return
-    setBusy(true); setErr('')
-    const { data, error } = await supabase.rpc('so_deliver', { p_ids: [...picked] })
-    setBusy(false)
-    if (error) { setErr(error.message); return }
-    setMsg(`บันทึกจัดส่งแล้ว ${(data as number) ?? 0} ใบ — สถานีเห็นสถานะจัดส่งเสร็จ`)
-    await load()
-  }
-
-  async function cancel() {
-    if (!picked.size) return
-    setBusy(true); setErr('')
-    const { data, error } = await supabase.rpc('so_cancel', { p_ids: [...picked], p_reason: reason })
-    setBusy(false); setAskCancel(false); setReason('')
-    if (error) { setErr(error.message); return }
-    setMsg(`ยกเลิกแล้ว ${(data as number) ?? 0} ใบ — สถานีเห็นสถานะยกเลิกพร้อมเหตุผล`)
-    await load()
-  }
-
-  /** ออกไฟล์ PO แบบเดียวกับหน้าคำนวณยอดเติม (25 คอลัมน์) */
-  async function exportPo() {
-    const ids = picked.size ? [...picked] : orders.map((o) => o.id)
-    const sel = orders.filter((o) => ids.includes(o.id))
-    if (!sel.length) return
-    const { data: cfgRows } = await supabase.from('template_config').select('key, value')
-    const cfg = Object.fromEntries(((cfgRows ?? []) as { key: string; value: string }[]).map((c) => [c.key, c.value]))
-    const [yy, mm, dd] = shipDate.split('-')
-    const d = `${dd}.${mm}.${yy}`
-
-    const rows = sel
-      .slice().sort((a, b) => a.branch_name.localeCompare(b.branch_name, 'th'))
-      .flatMap((o) => (byOrder.get(o.id) ?? []).filter((l) => l.qty > 0).map((l) => ({ o, l })))
-    const main = rows.filter(({ l }) => !l.items?.exclude_from_template)
-    const off = rows.filter(({ l }) => l.items?.exclude_from_template)
-    if (!main.length && !off.length) { setErr('ไม่มีรายการที่จำนวนมากกว่า 0'); return }
-
-    const groups = new Map<string, number>()
-    const tpl = main.map(({ o, l }) => {
-      if (!groups.has(o.plant_code)) groups.set(o.plant_code, groups.size + 1)
-      return {
-        'UDC_POTYPE': cfg['UDC_POTYPE'] ?? 'ZIN3',
-        'UDC_Vendor_Code': cfg['UDC_Vendor_Code'] ?? 'Z1101',
-        'Descr': cfg['Descr'] ?? '',
-        'Pur org': cfg['Pur org'] ?? '1000',
-        'Pur group': cfg['Pur group'] ?? '140',
-        'Currency': cfg['Currency'] ?? 'THB',
-        '*PO GROUP': groups.get(o.plant_code),
-        'Multi Group': '',
-        'Sequence No.': cfg['Sequence No.'] ?? '1',
-        '': o.plant_code,
-        ' ': o.shipto_name,
-        '*ITEM': l.mat_code,
-        'Item Descr': name(l),
-        'QTY(TransferUOM)': l.qty,
-        'UOM': l.items?.uom ?? '',
-        'UDC_FREEMARK': '',
-        'SchedShipDate': d,
-        'SCHEDARRIVDATE': d,
-        'UDC_STORLOC': cfg['UDC_STORLOC'] ?? '4001',
-        'UDC_TAXCODE': cfg['UDC_TAXCODE'] ?? 'V7',
-        'UDC_VALUTYPE': '',
-        'UDC_SHIPPOINT': '',
-        'UDC_TRUCKSIZE': '',
-        '*Shipto': '',
-        'UDC_SEPARATE': '',
-      }
+  useEffect(() => {
+    void supabase.rpc('so_station_list').then(({ data, error }) => {
+      if (error) { setErr(error.message); return }
+      setStations((data ?? []) as Station[])
     })
-    const wb = XLSX.utils.book_new()
-    if (tpl.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(tpl), 'template')
-    if (off.length) {
-      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(off.map(({ o, l }) => ({
-        'ใบสั่ง': o.id, 'รหัสสาขา': o.plant_code, 'สาขา': o.branch_name,
-        'รหัสสินค้า': l.mat_code, 'สินค้า': name(l), 'จำนวน': l.qty, 'หน่วย': l.items?.uom ?? '',
-      }))), 'สั่งแยก')
-    }
-    XLSX.writeFile(wb, `PO_สถานีสั่ง_${tab}_${shipDate.replace(/-/g, '')}.xlsx`)
+  }, [])
+
+  useEffect(() => {
+    if (!plant) return
+    save(plant)
+    setQty({}); setNote(''); setMsg(''); setErr(''); setNear([])
+    void loadStation(plant)
+  }, [plant])
+
+  async function loadStation(p: string) {
+    const [it, h] = await Promise.all([
+      supabase.rpc('so_station_items', { p_plant: p }),
+      supabase.rpc('so_history', { p_plant: p }),
+    ])
+    if (it.error) { setErr(it.error.message); return }
+    setItems((it.data ?? []) as Item[])
+    setHist((h.data ?? []) as Hist[])
   }
 
-  async function copyLink() {
-    try { await navigator.clipboard.writeText(link); setCopied(true); setTimeout(() => setCopied(false), 1600) }
-    catch { setErr('คัดลอกไม่ได้ — เลือกข้อความลิงก์แล้วคัดลอกเอง') }
+  const options = useMemo<Option[]>(() => stations.map((s) => ({
+    value: s.plant_code, label: s.branch_name, sub: s.district ?? s.plant_code,
+  })), [stations])
+  const station = stations.find((s) => s.plant_code === plant)
+
+  /** เลือกสถานี — ช่องค้นหาเลื่อนจากกลางจอไปมุมขวาบนแบบมอร์ฟ (เบราว์เซอร์ที่รองรับ) */
+  function choose(v: string) {
+    const go = () => setPlant(v)
+    const doc = document as Document & { startViewTransition?: (cb: () => void) => unknown }
+    if (!plant && doc.startViewTransition && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      doc.startViewTransition(() => flushSync(go))
+    } else go()
   }
 
-  const sum = useMemo(() => {
-    const sel = orders.filter((o) => picked.has(o.id))
-    const ls = sel.flatMap((o) => byOrder.get(o.id) ?? [])
-    return { n: sel.length, pcs: ls.reduce((s, l) => s + l.qty, 0) }
-  }, [orders, picked, byOrder])
+  const picked = useMemo(() => items.filter((it) => (qty[it.mat_code] ?? 0) > 0), [items, qty])
+  const pickedKey = picked.map((p) => p.mat_code).sort().join(',')
 
-  const editable = tab === 'รอเปิดPO'
-  const allPicked = orders.length > 0 && orders.every((o) => picked.has(o.id))
+  // สถานีในอำเภอเดียวกันที่มีของเกิน — ดึงใหม่เมื่อรายการที่กรอกเปลี่ยน
+  useEffect(() => {
+    if (!plant || !pickedKey) { setNear([]); return }
+    const t = setTimeout(() => {
+      void supabase.rpc('so_nearby', { p_plant: plant, p_mats: pickedKey.split(',') })
+        .then(({ data }) => setNear((data ?? []) as Near[]))
+    }, 500)
+    return () => clearTimeout(t)
+  }, [plant, pickedKey])
+
+  const shown = useMemo(() => {
+    const t = q.trim().toLowerCase()
+    return items.filter((it) => {
+      if (filter === 'mine' && !(qty[it.mat_code] > 0)) return false
+      if (filter !== 'all' && filter !== 'mine' && cls(it.class_fix) !== filter) return false
+      if (t && !`${it.item_name} ${it.mat_code}`.toLowerCase().includes(t)) return false
+      return true
+    })
+  }, [items, filter, q, qty])
+
+  const count = (c: string) => items.filter((it) => cls(it.class_fix) === c).length
+  const total = picked.reduce((s, it) => s + (qty[it.mat_code] ?? 0), 0)
+  const warnDoh = picked.filter((it) => overDoh(it, qty[it.mat_code]))
+  const warnC = picked.filter((it) => it.class_fix === 'Class C')
+  const warnDepot = picked.filter((it) => it.depot_qty !== null && qty[it.mat_code] > it.depot_qty)
+
+  function setLine(mat: string, v: string) {
+    const n = Math.max(0, Math.min(100000, Math.floor(Number(v.replace(/[^\d]/g, '')) || 0)))
+    setQty((cur) => ({ ...cur, [mat]: n }))
+  }
+
+  async function submit() {
+    setBusy(true); setErr('')
+    const lines = picked.map((it) => ({ mat_code: it.mat_code, qty: qty[it.mat_code] }))
+    const { data, error } = await supabase.rpc('so_submit', { p_plant: plant, p_lines: lines, p_note: note })
+    setBusy(false); setConfirm(false)
+    if (error) { setErr(error.message); return }
+    setMsg(`ส่งใบสั่งเลขที่ ${data} แล้ว · ${picked.length} รายการ ${n0(total)} ชิ้น — ดูสถานะได้ที่ประวัติการสั่งด้านล่าง`)
+    setQty({}); setNote('')
+    await loadStation(plant)
+  }
+
+  const nearBy = useMemo(() => {
+    const m = new Map<string, Near[]>()
+    near.forEach((n) => m.set(n.mat_code, [...(m.get(n.mat_code) ?? []), n]))
+    return m
+  }, [near])
 
   return (
-    <>
-      <h2>ใบสั่งจากสถานี</h2>
-      <p className="lede">
-        สถานีสั่งเองผ่านลิงก์ · คลังแก้จำนวน ออกไฟล์ PO แล้วใส่เลข PO ยืนยัน · เปิด PO แล้วนับเป็นของกำลังมาในการคำนวณเติมรายวัน
-      </p>
-
-      <div className="card">
-        <div className="spread" style={{ flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
-          <div style={{ minWidth: 0 }}>
-            <h3 style={{ marginBottom: 2 }}>ลิงก์สำหรับสถานี</h3>
-            <code style={{ fontSize: 12.5, color: 'var(--ink-2)', overflowWrap: 'anywhere' }}>{link}</code>
-            <p className="hint" style={{ margin: '4px 0 0' }}>
-              เปิดได้โดยไม่ต้องล็อกอิน — ใครมีลิงก์ก็สั่งในนามสถานีไหนก็ได้ ตรวจก่อนเปิด PO ทุกครั้ง
-            </p>
+    <div className="so-wrap">
+      <header className="so-head">
+        <div className="row" style={{ gap: 12 }}>
+          <span className="logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
+              <path d="M4 17V9m0 0 8-5 8 5m-16 0 8 5 8-5m0 0v8m-8 5v-8" stroke="currentColor"
+                strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </span>
+          <div>
+            <h2 style={{ margin: 0 }}>สั่งสินค้า</h2>
+            <div className="hint" style={{ margin: 0 }}>คลังแม่กลอง · สำหรับสถานี</div>
           </div>
-          <button className="btn ghost" onClick={copyLink}>{copied ? 'คัดลอกแล้ว' : 'คัดลอกลิงก์'}</button>
         </div>
-      </div>
-
-      <div className="row" style={{ gap: 8, marginBottom: 14 }}>
-        {TABS.map(([k, l]) => (
-          <button key={k} className={`btn ${tab === k ? '' : 'ghost'}`} onClick={() => setTab(k)}>
-            {l}{counts[k] ? ` ${counts[k]}` : ''}
-          </button>
-        ))}
-      </div>
+        {plant && (
+          <div className="so-pick">
+            <span className="hint" style={{ margin: 0 }}>สถานี</span>
+            <div className="so-picker">
+              <Picker options={options} value={plant} onChange={choose} width={340}
+                placeholder="พิมพ์ชื่อหรือรหัสสถานี" />
+            </div>
+          </div>
+        )}
+      </header>
 
       {err && <div className="note bad" style={{ marginBottom: 12 }}>{err}</div>}
       {msg && <div className="note good" style={{ marginBottom: 12 }}>{msg}</div>}
 
-      <div className="card">
-        <div className="spread" style={{ flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
-          <div>
-            <h3 style={{ marginBottom: 2 }}>{TABS.find(([k]) => k === tab)?.[1]} <small style={{ color: 'var(--ink-3)' }}>{orders.length} ใบ</small></h3>
-            <p className="hint" style={{ margin: 0 }}>
-              {tab === 'รอเปิดPO' && 'แก้จำนวนในช่อง "ส่งจริง" (0 = ตัดรายการ) · ติ๊กใบที่จะเปิด PO ใส่เลข PO แล้วกดยืนยัน'}
-              {tab === 'รอจัดส่ง' && 'ติ๊กใบที่ส่งถึงสถานีแล้ว กดจัดส่งแล้ว · เกิน 7 วันนับจากเปิด PO จะขึ้นจัดส่งเสร็จเอง'}
-              {(tab === 'จัดส่งแล้ว' || tab === 'ยกเลิก') && '60 วันล่าสุด'}
-            </p>
+      {!plant && (
+        <section className="so-hero" aria-labelledby="so-hero-title">
+          <h3 id="so-hero-title">เลือกสถานีของคุณ</h3>
+          <p className="hint">พิมพ์ชื่อหรือรหัสสถานี เช่น เขาย้อย หรือ S196 แล้วเลือกจากรายการ</p>
+          <div className="so-picker big">
+            <Picker options={options} value={plant} onChange={choose} width={560}
+              placeholder="ค้นหาสถานี…" />
           </div>
-          {orders.length > 0 && tab !== 'ยกเลิก' && (
-            <div className="row" style={{ gap: 8 }}>
-              {/* ออกไฟล์ template ได้ทุกสถานะ (ยกเว้นยกเลิก) แบบเดียวกับหน้าคำนวณยอดเติม */}
-              <label className="row" style={{ gap: 6, fontSize: 13 }}>
-                วันส่ง <input type="date" value={shipDate} onChange={(e) => setShipDate(e.target.value)} />
-              </label>
-              <button className="btn ghost" onClick={exportPo}>
-                Export template{picked.size ? ` ${picked.size} ใบ` : 'ทั้งหมด'}
-              </button>
-              {(tab === 'รอเปิดPO' || tab === 'รอจัดส่ง') && (askCancel ? (
-                <>
-                  <input type="text" placeholder="เหตุผล (สถานีจะเห็น)" value={reason}
-                    onChange={(e) => setReason(e.target.value)} style={{ width: 200 }} />
-                  <button className="btn ghost" onClick={() => setAskCancel(false)}>ไม่ยกเลิก</button>
-                  <button className="btn" style={{ background: 'var(--alarm)' }} onClick={cancel} disabled={busy}>
-                    ยืนยันยกเลิก {picked.size} ใบ
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button className="btn ghost" disabled={!picked.size} onClick={() => setAskCancel(true)}>
-                    ยกเลิก{picked.size ? ` ${picked.size} ใบ` : 'ที่ติ๊ก'}
-                  </button>
-                  {tab === 'รอเปิดPO' ? (
-                    <button className="btn" disabled={!picked.size || busy} onClick={openPo}>
-                      ยืนยันเปิด PO{picked.size ? ` ${picked.size} ใบ` : ''}
-                    </button>
-                  ) : (
-                    <button className="btn" disabled={!picked.size || busy} onClick={deliver}>
-                      จัดส่งแล้ว{picked.size ? ` ${picked.size} ใบ` : ''}
-                    </button>
-                  )}
-                </>
-              ))}
-            </div>
-          )}
-        </div>
-        {picked.size > 0 && (
-          <p className="hint" style={{ margin: '10px 0 0' }}>เลือกไว้ {sum.n} ใบ · {n0(sum.pcs)} ชิ้น</p>
-        )}
+          <p className="hint" style={{ marginTop: 14 }}>{stations.length ? `${stations.length} สถานี` : 'กำลังโหลดรายชื่อสถานี…'}</p>
+        </section>
+      )}
 
-        {orders.length === 0 ? (
-          <div className="note" style={{ marginTop: 14 }}>ไม่มีใบในสถานะนี้</div>
-        ) : (
-          <div className="tw" style={{ marginTop: 14, maxHeight: '64vh' }}>
+      {plant && station && (
+        <>
+          <div className="card">
+            <div className="spread" style={{ flexWrap: 'wrap', gap: 12 }}>
+              <div>
+                <h3 style={{ marginBottom: 2 }}>{station.branch_name}</h3>
+                <p className="hint" style={{ margin: 0 }}>
+                  {station.plant_code}{station.district ? ` · ${station.district}` : ''}
+                  {items[0] ? ` · สต็อกสถานี ณ ${items[0].snapshot_date}` : ''}
+                  {items[0]?.depot_date ? ` · สต็อกคลัง ณ ${items[0].depot_date}` : ''}
+                </p>
+              </div>
+              <div className="row so-legend">
+                <span className="so-cls a">A</span><span className="hint" style={{ margin: 0 }}>ขายดี</span>
+                <span className="so-cls b">B</span><span className="hint" style={{ margin: 0 }}>ปานกลาง</span>
+                <span className="so-cls c">C</span><span className="hint" style={{ margin: 0 }}>ขายน้อย งดสั่ง</span>
+              </div>
+            </div>
+
+            <div className="row" style={{ marginTop: 16, gap: 8 }}>
+              {([['all', `ทั้งหมด ${items.length}`], ['A', `A ${count('A')}`], ['B', `B ${count('B')}`],
+                ['C', `C ${count('C')}`], ['mine', `ที่กรอก ${picked.length}`]] as [Filter, string][])
+                .map(([k, l]) => (
+                  <button key={k} className={`btn ${filter === k ? '' : 'ghost'}`}
+                    style={{ padding: '7px 16px' }} onClick={() => setFilter(k)}>{l}</button>
+                ))}
+              <input type="search" placeholder="ค้นหาสินค้า" value={q}
+                onChange={(e) => setQ(e.target.value)} style={{ flex: 1, minWidth: 180 }} />
+            </div>
+          </div>
+
+          <div className="tw so-table" style={{ maxHeight: 'none' }}>
             <table>
               <thead>
                 <tr>
-                  <th style={{ width: 34 }}>
-                    {tab !== 'ยกเลิก' && (
-                      <input type="checkbox" checked={allPicked} aria-label="เลือกทั้งหมด"
-                        onChange={() => setPicked(allPicked ? new Set() : new Set(orders.map((o) => o.id)))} />
-                    )}
-                  </th>
-                  <th>ใบ / สถานี</th>
-                  <th>สั่งเมื่อ</th>
-                  <th className="num">รายการ</th>
-                  <th className="num">ชิ้น</th>
-                  <th>ต้องดู</th>
-                  <th>{tab === 'รอเปิดPO' ? 'เลข PO' : 'PO'}</th>
-                  <th></th>
+                  <th>สินค้า</th>
+                  <th>คลาส</th>
+                  <th className="num">คงเหลือ</th>
+                  <th className="num">ขาย 30 วัน</th>
+                  <th className="num">DOH ตอนนี้</th>
+                  <th className="num">คลังมี</th>
+                  <th className="num" style={{ width: 130 }}>สั่ง (ชิ้น)</th>
+                  <th className="num">DOH หลังสั่ง</th>
                 </tr>
               </thead>
               <tbody>
-                {orders.map((o) => {
-                  const ls = byOrder.get(o.id) ?? []
-                  const pcs = ls.reduce((s, l) => s + l.qty, 0)
-                  const cC = ls.filter((l) => l.class_fix === 'Class C' && l.qty > 0).length
-                  const cD = ls.filter((l) => l.qty > 0 && (!(l.spd && l.spd > 0) || (afterOf(l, l.qty) ?? 0) > DOH_MAX)).length
-                  const isOpen = open.has(o.id)
+                {shown.map((it) => {
+                  const v = qty[it.mat_code] ?? 0
+                  const after = v > 0 ? dohAfter(it, v) : null
+                  const over = overDoh(it, v)
                   return (
-                    <Fragment key={o.id}>
-                      <tr>
-                        <td>
-                          {tab !== 'ยกเลิก' && (
-                            <input type="checkbox" checked={picked.has(o.id)} aria-label={`เลือกใบ ${o.id}`}
-                              onChange={() => toggle(picked, o.id, setPicked)} />
-                          )}
-                        </td>
-                        <td>
-                          <strong>#{o.id}</strong> {o.branch_name}
-                          <div className="hint" style={{ margin: 0 }}>{o.plant_code}</div>
-                          {o.note && <div style={{ fontSize: 12.5, color: 'var(--ink-2)', marginTop: 2 }}>หมายเหตุ: {o.note}</div>}
-                          {o.cancel_reason && <div style={{ fontSize: 12.5, color: 'var(--alarm)', marginTop: 2 }}>ยกเลิก: {o.cancel_reason}</div>}
-                        </td>
-                        <td style={{ whiteSpace: 'nowrap' }}>
-                          {when(o.created_at)}
-                          {tab === 'รอจัดส่ง' && (
-                            <div className="hint" style={{ margin: 0 }}>
-                              เปิด PO {daysSince(o.po_at)} วัน · ขึ้นจัดส่งเสร็จเองในอีก {Math.max(0, 7 - daysSince(o.po_at))} วัน
-                            </div>
-                          )}
-                        </td>
-                        <td className="num">{ls.length}</td>
-                        <td className="num"><strong>{n0(pcs)}</strong></td>
-                        <td>
-                          <div className="row" style={{ gap: 4 }}>
-                            {cC > 0 && <span className="tag alarm">Class C {cC}</span>}
-                            {cD > 0 && <span className="tag oil">DOH เกิน {cD}</span>}
-                          </div>
-                        </td>
-                        <td>
-                          {tab === 'รอเปิดPO' ? (
-                            <input type="text" value={po[o.id] ?? ''} placeholder="4500…" style={{ width: 130 }}
-                              onChange={(e) => {
-                                setPo({ ...po, [o.id]: e.target.value })
-                                if (e.target.value && !picked.has(o.id)) setPicked(new Set(picked).add(o.id))
-                              }} />
-                          ) : (o.po_no ?? '—')}
-                        </td>
-                        <td>
-                          <button className="btn ghost" style={{ padding: '3px 12px' }}
-                            onClick={() => toggle(open, o.id, setOpen)}>{isOpen ? 'ซ่อน' : 'ดู'}</button>
-                        </td>
-                      </tr>
-                      {isOpen && (
-                        <tr>
-                          <td></td>
-                          <td colSpan={7} style={{ paddingTop: 0 }}>
-                            <table style={{ fontSize: 12.5 }}>
-                              <thead>
-                                <tr>
-                                  <th>สินค้า</th><th>คลาส</th>
-                                  <th className="num">คงเหลือ</th><th className="num">ขาย/วัน</th>
-                                  <th className="num">DOH ก่อน</th>
-                                  <th className="num" title={depot.date ? `WMS ณ ${depot.date}` : 'ยังไม่มีไฟล์ WMS'}>คลังมี</th>
-                                  <th className="num">สถานีสั่ง</th>
-                                  <th className="num">{editable ? 'ส่งจริง' : 'ส่ง'}</th><th className="num">DOH หลังส่ง</th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {ls.map((l) => {
-                                  const a = l.qty > 0 ? afterOf(l, l.qty) : null
-                                  const over = l.qty > 0 && (!(l.spd && l.spd > 0) || (a ?? 0) > DOH_MAX)
-                                  return (
-                                    <tr key={l.id} className={`so-row ${clsKey(l.class_fix)}`}>
-                                      <td>{name(l)}<div className="hint" style={{ margin: 0 }}>{l.mat_code}</div></td>
-                                      <td><span className={`so-cls sm ${clsKey(l.class_fix)}`}>{cls(l.class_fix) || '—'}</span></td>
-                                      <td className="num">{n0(l.stock_pcs)}</td>
-                                      <td className="num">{n1(l.spd)}</td>
-                                      <td className="num">{l.doh_before === null ? 'ไม่มียอดขาย' : n1(l.doh_before)}</td>
-                                      <td className="num">
-                                        {depot.date === null ? '—' : (() => {
-                                          const dq = depot.qty.get(l.mat_code)
-                                          if (dq === undefined) return <span className="hint" style={{ margin: 0 }}>ไม่มีในไฟล์</span>
-                                          if (dq <= 0) return <span className="tag alarm">หมด</span>
-                                          return <span className={l.qty > dq ? 'so-short' : undefined}>{n0(dq)}</span>
-                                        })()}
-                                      </td>
-                                      <td className="num">{n0(l.qty_req)}</td>
-                                      <td className="num">
-                                        {editable ? (
-                                          <input className="so-qty" inputMode="numeric" aria-label={`ส่งจริง ${name(l)}`}
-                                            value={edit[l.id] ?? String(l.qty)}
-                                            onChange={(e) => setEdit({ ...edit, [l.id]: e.target.value.replace(/[^\d]/g, '') })}
-                                            onBlur={() => saveQty(l)}
-                                            onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }} />
-                                        ) : (
-                                          <strong>{n0(l.qty)}</strong>
-                                        )}
-                                      </td>
-                                      <td className="num">
-                                        {l.qty > 0
-                                          ? <span className={`so-after${over ? ' over' : ''}`}>{a === null ? 'ไม่มียอดขาย' : n1(a)}</span>
-                                          : <span className="hint" style={{ margin: 0 }}>ตัดออก</span>}
-                                      </td>
-                                    </tr>
-                                  )
-                                })}
-                              </tbody>
-                            </table>
-                          </td>
-                        </tr>
-                      )}
-                    </Fragment>
+                    <tr key={it.mat_code} className={`so-row ${clsKey(it.class_fix)}${v > 0 ? ' on' : ''}`}>
+                      <td>
+                        <div className="so-name">{it.item_name}</div>
+                        <div className="hint" style={{ margin: 0 }}>
+                          {it.mat_code}
+                          {it.pending_qty > 0 && <span className="tag" style={{ marginLeft: 8 }}>สั่งไว้แล้ว {n0(it.pending_qty)}</span>}
+                        </div>
+                      </td>
+                      <td><span className={`so-cls ${clsKey(it.class_fix)}`}>{cls(it.class_fix) || '—'}</span></td>
+                      <td className="num">{n0(it.stock_pcs)}</td>
+                      <td className="num">{n0(it.sales_30)}</td>
+                      <td className="num">{it.doh === null ? <span className="hint" style={{ margin: 0 }}>ไม่มียอดขาย</span> : n1(it.doh)}</td>
+                      <td className="num">
+                        {it.depot_qty === null
+                          ? <span className="hint" style={{ margin: 0 }}>—</span>
+                          : it.depot_qty <= 0
+                            ? <span className="tag alarm">หมด</span>
+                            : <span className={v > it.depot_qty ? 'so-short' : undefined}>{n0(it.depot_qty)}</span>}
+                      </td>
+                      <td className="num">
+                        <input className="so-qty" inputMode="numeric" aria-label={`จำนวนสั่ง ${it.item_name}`}
+                          value={v || ''} placeholder="0" onChange={(e) => setLine(it.mat_code, e.target.value)} />
+                      </td>
+                      <td className="num">
+                        {v > 0 ? (
+                          <span className={`so-after${over ? ' over' : ''}`}>
+                            {after === null ? 'ไม่มียอดขาย' : `${n1(after)} วัน`}
+                          </span>
+                        ) : '—'}
+                      </td>
+                    </tr>
                   )
                 })}
+                {shown.length === 0 && (
+                  <tr><td colSpan={8} className="hint" style={{ textAlign: 'center', padding: 24 }}>ไม่มีสินค้าที่ตรง</td></tr>
+                )}
               </tbody>
             </table>
           </div>
-        )}
-      </div>
-    </>
+
+          {picked.length > 0 && (
+            <div className="so-bar" role="region" aria-label="สรุปที่จะสั่ง">
+              <div>
+                <strong>{picked.length}</strong> รายการ · <strong>{n0(total)}</strong> ชิ้น
+                {warnDoh.length > 0 && <span className="tag alarm" style={{ marginLeft: 8 }}>DOH เกิน {DOH_MAX} วัน {warnDoh.length}</span>}
+                {warnC.length > 0 && <span className="tag alarm" style={{ marginLeft: 8 }}>Class C {warnC.length}</span>}
+              </div>
+              <button className="btn" disabled={busy} onClick={() => setConfirm(true)}>สั่งสินค้า</button>
+            </div>
+          )}
+
+          {picked.length > 0 && (
+            <div className="card" style={{ marginTop: 14 }}>
+              <h3>สถานีใกล้เคียงที่มีของเกิน</h3>
+              <p className="hint">
+                สถานีในอำเภอเดียวกันที่สินค้าตัวนั้นมี DOH เกิน {DOH_MAX} วัน — ไว้ประสานขอโอนกันเองได้ (ข้อมูลอย่างเดียว)
+              </p>
+              {picked.map((it) => {
+                const list = nearBy.get(it.mat_code) ?? []
+                return (
+                  <details key={it.mat_code} className="so-near">
+                    <summary>
+                      <span>{it.item_name}</span>
+                      <span className={`tag ${list.length ? 'ok' : ''}`}>
+                        {list.length ? `${list.length} สถานี` : 'ไม่มี'}
+                      </span>
+                    </summary>
+                    {list.length > 0 && (
+                      <table>
+                        <thead>
+                          <tr><th>สถานี</th><th className="num">คงเหลือ</th><th className="num">ขาย/วัน</th>
+                            <th className="num">DOH</th><th className="num">เกิน 40 วันประมาณ</th></tr>
+                        </thead>
+                        <tbody>
+                          {list.map((n) => (
+                            <tr key={n.plant_code}>
+                              <td>{n.branch_name}</td>
+                              <td className="num">{n0(n.stock_pcs)}</td>
+                              <td className="num">{n1(n.spd)}</td>
+                              <td className="num">{n.doh === null ? 'ไม่มียอดขาย' : n1(n.doh)}</td>
+                              <td className="num"><strong>{n0(n.over_40)}</strong> ชิ้น</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </details>
+                )
+              })}
+            </div>
+          )}
+
+          <div className="card">
+            <label htmlFor="so-note"><strong>หมายเหตุ</strong> <span className="hint">(ไม่ใส่ก็ได้)</span></label>
+            <textarea id="so-note" rows={2} maxLength={500} value={note}
+              placeholder="เช่น ต้องการด่วนก่อนวันศุกร์" onChange={(e) => setNote(e.target.value)} />
+            <div className="spread" style={{ alignItems: 'center', marginTop: 12, flexWrap: 'wrap', gap: 12 }}>
+              <div>
+                <strong>{picked.length}</strong> รายการ · <strong>{n0(total)}</strong> ชิ้น
+                {warnDoh.length > 0 && <span className="tag alarm" style={{ marginLeft: 8 }}>DOH เกิน {DOH_MAX} วัน {warnDoh.length}</span>}
+                {warnC.length > 0 && <span className="tag alarm" style={{ marginLeft: 8 }}>Class C {warnC.length}</span>}
+              </div>
+              <div className="row">
+                {picked.length > 0 && <button className="btn ghost" onClick={() => setQty({})}>ล้าง</button>}
+                <button className="btn" disabled={picked.length === 0 || busy} onClick={() => setConfirm(true)}>
+                  สั่งสินค้า
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="card">
+            <h3>ประวัติการสั่ง</h3>
+            <p className="hint">90 วันล่าสุด · เปิด PO แล้วเกิน 7 วันจะเปลี่ยนเป็นจัดส่งเสร็จเอง</p>
+            {hist.length === 0 ? <div className="note">ยังไม่เคยสั่ง</div> : (
+              <div className="tw" style={{ maxHeight: '50vh' }}>
+                <table>
+                  <thead>
+                    <tr><th>เลขที่</th><th>สั่งเมื่อ</th><th>รายการ</th><th>สถานะ</th><th>เลข PO</th></tr>
+                  </thead>
+                  <tbody>
+                    {hist.map((h) => (
+                      <tr key={h.id}>
+                        <td className="num" style={{ textAlign: 'left' }}>#{h.id}</td>
+                        <td style={{ whiteSpace: 'nowrap' }}>{when(h.created_at)}</td>
+                        <td style={{ fontSize: 12.5 }}>
+                          {(h.lines ?? []).map((l) => (
+                            <div key={l.mat_code} className="so-hline">
+                              <span><span className={`so-cls sm ${clsKey(l.class_fix)}`}>{cls(l.class_fix) || '—'}</span> {l.item_name}</span>
+                              <span>
+                                {l.qty !== l.qty_req
+                                  ? <><s className="hint">{n0(l.qty_req)}</s> → <strong>{n0(l.qty)}</strong></>
+                                  : <strong>{n0(l.qty)}</strong>} ชิ้น
+                              </span>
+                            </div>
+                          ))}
+                          {h.note && <div className="hint" style={{ margin: '4px 0 0' }}>หมายเหตุ: {h.note}</div>}
+                          {h.cancel_reason && <div style={{ color: 'var(--alarm)', marginTop: 4 }}>เหตุผลที่ยกเลิก: {h.cancel_reason}</div>}
+                        </td>
+                        <td>
+                          <span className={`tag ${STATUS_TONE[h.status] ?? ''}`}>{STATUS_TEXT[h.status] ?? h.status}</span>
+                          {h.delivered_at && h.status === 'จัดส่งแล้ว' && (
+                            <div className="hint" style={{ margin: '4px 0 0' }}>{when(h.delivered_at)}</div>
+                          )}
+                        </td>
+                        <td>{h.po_no ?? '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {confirm && (
+        <div className="so-modal" role="dialog" aria-modal="true" aria-labelledby="so-modal-title"
+          onClick={(e) => { if (e.target === e.currentTarget) setConfirm(false) }}>
+          <div className="so-dialog">
+            <h3 id="so-modal-title">ยืนยันสั่งสินค้า</h3>
+            <p style={{ margin: '0 0 12px' }}>
+              {station?.branch_name} · {picked.length} รายการ {n0(total)} ชิ้น
+            </p>
+
+            {warnDoh.length > 0 && (
+              <div className="so-warn">
+                <strong>มีจำนวน DOH เกิน อาจจะได้รับสินค้าไม่ตรงตามที่สั่ง</strong>
+                {warnDoh.map((it) => {
+                  const a = dohAfter(it, qty[it.mat_code])
+                  return (
+                    <div key={it.mat_code} className="so-hline">
+                      <span>{it.item_name}</span>
+                      <span>{a === null ? 'ไม่มียอดขาย' : `DOH ${n1(a)} วัน`}</span>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+            {warnDepot.length > 0 && (
+              <div className="so-warn soft">
+                <strong>คลังมีไม่พอ อาจจะได้รับไม่ครบตามที่สั่ง</strong>
+                {warnDepot.map((it) => (
+                  <div key={it.mat_code} className="so-hline">
+                    <span>{it.item_name}</span>
+                    <span>สั่ง {n0(qty[it.mat_code])} · คลังมี {n0(it.depot_qty)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {warnC.length > 0 && (
+              <div className="so-warn">
+                <strong>งดสั่งสินค้า Class C อาจจะถูกตัดออกจากรายการ</strong>
+                {warnC.map((it) => (
+                  <div key={it.mat_code} className="so-hline">
+                    <span>{it.item_name}</span><span>{n0(qty[it.mat_code])} ชิ้น</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="so-list">
+              {picked.map((it) => (
+                <Fragment key={it.mat_code}>
+                  <div className="so-hline">
+                    <span><span className={`so-cls sm ${clsKey(it.class_fix)}`}>{cls(it.class_fix) || '—'}</span> {it.item_name}</span>
+                    <strong>{n0(qty[it.mat_code])} ชิ้น</strong>
+                  </div>
+                </Fragment>
+              ))}
+            </div>
+            {note.trim() && <p className="hint" style={{ margin: '10px 0 0' }}>หมายเหตุ: {note.trim()}</p>}
+
+            <div className="row" style={{ justifyContent: 'flex-end', marginTop: 18 }}>
+              <button className="btn ghost" onClick={() => setConfirm(false)}>กลับไปแก้</button>
+              <button className="btn" onClick={submit} disabled={busy}>{busy ? 'กำลังส่ง…' : 'ยืนยันสั่ง'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
   )
 }
