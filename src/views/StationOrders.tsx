@@ -212,7 +212,7 @@ export default function StationOrders() {
         'รหัสสินค้า': l.mat_code, 'สินค้า': name(l), 'จำนวน': l.qty, 'หน่วย': l.items?.uom ?? '',
       }))), 'สั่งแยก')
     }
-    XLSX.writeFile(wb, `PO_สถานีสั่ง_${shipDate.replace(/-/g, '')}.xlsx`)
+    XLSX.writeFile(wb, `PO_สถานีสั่ง_${tab}_${shipDate.replace(/-/g, '')}.xlsx`)
   }
 
   async function copyLink() {
@@ -270,19 +270,16 @@ export default function StationOrders() {
               {(tab === 'จัดส่งแล้ว' || tab === 'ยกเลิก') && '60 วันล่าสุด'}
             </p>
           </div>
-          {orders.length > 0 && (tab === 'รอเปิดPO' || tab === 'รอจัดส่ง') && (
+          {orders.length > 0 && tab !== 'ยกเลิก' && (
             <div className="row" style={{ gap: 8 }}>
-              {tab === 'รอเปิดPO' && (
-                <>
-                  <label className="row" style={{ gap: 6, fontSize: 13 }}>
-                    วันส่ง <input type="date" value={shipDate} onChange={(e) => setShipDate(e.target.value)} />
-                  </label>
-                  <button className="btn ghost" onClick={exportPo}>
-                    ออกไฟล์ PO{picked.size ? ` ${picked.size} ใบ` : 'ทั้งหมด'}
-                  </button>
-                </>
-              )}
-              {askCancel ? (
+              {/* ออกไฟล์ template ได้ทุกสถานะ (ยกเว้นยกเลิก) แบบเดียวกับหน้าคำนวณยอดเติม */}
+              <label className="row" style={{ gap: 6, fontSize: 13 }}>
+                วันส่ง <input type="date" value={shipDate} onChange={(e) => setShipDate(e.target.value)} />
+              </label>
+              <button className="btn ghost" onClick={exportPo}>
+                Export template{picked.size ? ` ${picked.size} ใบ` : 'ทั้งหมด'}
+              </button>
+              {(tab === 'รอเปิดPO' || tab === 'รอจัดส่ง') && (askCancel ? (
                 <>
                   <input type="text" placeholder="เหตุผล (สถานีจะเห็น)" value={reason}
                     onChange={(e) => setReason(e.target.value)} style={{ width: 200 }} />
@@ -306,7 +303,7 @@ export default function StationOrders() {
                     </button>
                   )}
                 </>
-              )}
+              ))}
             </div>
           )}
         </div>
@@ -322,7 +319,7 @@ export default function StationOrders() {
               <thead>
                 <tr>
                   <th style={{ width: 34 }}>
-                    {(tab === 'รอเปิดPO' || tab === 'รอจัดส่ง') && (
+                    {tab !== 'ยกเลิก' && (
                       <input type="checkbox" checked={allPicked} aria-label="เลือกทั้งหมด"
                         onChange={() => setPicked(allPicked ? new Set() : new Set(orders.map((o) => o.id)))} />
                     )}
@@ -347,7 +344,7 @@ export default function StationOrders() {
                     <Fragment key={o.id}>
                       <tr>
                         <td>
-                          {(tab === 'รอเปิดPO' || tab === 'รอจัดส่ง') && (
+                          {tab !== 'ยกเลิก' && (
                             <input type="checkbox" checked={picked.has(o.id)} aria-label={`เลือกใบ ${o.id}`}
                               onChange={() => toggle(picked, o.id, setPicked)} />
                           )}
