@@ -831,6 +831,7 @@ td.num input { width: 72px; text-align: right; font-family: var(--mono); padding
   background: var(--panel); border-radius: 36px; min-height: calc(100vh - 36px);
   animation: shellIn .9s var(--ease-out) 1.15s backwards;
 }
+.so-wrap.again { animation: none; }   /* สลับ PTC OLP ↔ PTF ไม่ต้องเปิดแผงซ้ำ */
 .so-wrap > * { animation: cardIn .7s var(--ease-out) backwards; }
 .so-wrap > *:nth-child(2) { animation-delay: .06s; }
 .so-wrap > *:nth-child(3) { animation-delay: .12s; }
@@ -861,6 +862,59 @@ td.num input { width: 72px; text-align: right; font-family: var(--mono); padding
   animation-duration: .7s; animation-timing-function: cubic-bezier(.2, .9, .25, 1);
 }
 ::view-transition-old(so-picker), ::view-transition-new(so-picker) { height: 100%; object-fit: fill; }
+
+/* ขั้นแรก: เลือกประเภท PTC OLP / PTF · กดแล้วปุ่มลอยขึ้นจางหาย แล้วช่องค้นหาสถานีค่อยขึ้นมา */
+.so-seg-btns { display: flex; gap: 18px; flex-wrap: wrap; justify-content: center; }
+.so-seg-btn {
+  position: relative; width: min(250px, 42vw); min-height: 150px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+  border: 2px solid var(--act-soft); border-radius: 28px; cursor: pointer;
+  background: var(--card); color: var(--ink); font: inherit; box-shadow: var(--sh-2);
+  animation: segIn .7s var(--ease-out) backwards;
+  transition: transform .25s var(--ease-pop), box-shadow .25s, border-color .2s, background .2s;
+}
+.so-seg-btn + .so-seg-btn { animation-delay: .08s; }
+.so-seg-btn:hover:not(:disabled) { transform: translateY(-4px); border-color: var(--brand); box-shadow: 0 18px 36px -18px rgba(47, 93, 66, .45); }
+.so-seg-btn:active:not(:disabled) { transform: translateY(-1px) scale(.98); }
+.so-seg-btn:focus-visible { outline: none; border-color: var(--brand); box-shadow: 0 0 0 5px rgba(47, 93, 66, .16), var(--sh-2); }
+.so-seg-btn:disabled { cursor: default; }
+.so-seg-btn:not(.alt) { background: var(--brand); border-color: var(--brand); color: #fff; }
+.so-seg-btn:not(.alt):hover:not(:disabled) { background: var(--brand-d); }
+.so-seg-k { font-size: 13px; opacity: .75; }
+.so-seg-v { font-size: clamp(24px, 3.4vw, 32px); font-weight: 700; letter-spacing: -.02em; }
+@keyframes segIn { from { opacity: 0; transform: translateY(18px) scale(.96); } }
+
+.so-seg.leaving h3, .so-seg.leaving > .hint { animation: floatAway .5s var(--ease-out) forwards; }
+.so-seg.leaving .so-seg-btn { animation: floatAway .55s var(--ease-out) forwards; }
+.so-seg.leaving .so-seg-btn + .so-seg-btn { animation-delay: .07s; }
+@keyframes floatAway {
+  to { opacity: 0; transform: translateY(-60px) scale(.94); filter: blur(6px); }
+}
+.so-hero-in > * { animation: segIn .6s var(--ease-out) backwards; }
+.so-hero-in > *:nth-child(2) { animation-delay: .06s; }
+.so-hero-in > *:nth-child(3) { animation-delay: .12s; }
+.so-hero-in > *:nth-child(n+4) { animation-delay: .18s; }
+.so-hero { position: relative; }
+.so-hero-in { padding-top: 60px; }
+.so-back {
+  position: absolute; top: 0; left: 0;
+  display: inline-flex; align-items: center; gap: 4px;
+  border: 1px solid var(--rule); background: var(--card); cursor: pointer;
+  font: inherit; font-size: 13.5px; font-weight: 600; color: var(--ink-2);
+  padding: 8px 16px; border-radius: 99px; box-shadow: var(--sh);
+}
+.so-back:hover { color: var(--brand-d); background: var(--brand-l); border-color: var(--act-soft); }
+.so-back-sm { padding: 6px 12px !important; font-size: 12.5px !important; white-space: nowrap; }
+/* ปุ่ม − / + ข้างช่องจำนวนลัง (หน้า PTF) */
+.so-step { display: inline-flex; align-items: center; gap: 6px; }
+.so-step button {
+  width: 30px; height: 30px; border-radius: 10px; border: 1px solid var(--rule);
+  background: var(--card); color: var(--ink-2); font: inherit; font-size: 16px; font-weight: 700;
+  cursor: pointer; display: grid; place-items: center; transition: background .15s, transform .15s var(--ease-pop);
+}
+.so-step button:hover:not(:disabled) { background: var(--brand-l); color: var(--brand-d); transform: scale(1.08); }
+.so-step button:disabled { opacity: .35; cursor: default; }
+.so-step input.so-qty { width: 64px; }
 
 .so-cls {
   display: inline-grid; place-items: center;
