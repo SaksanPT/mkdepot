@@ -60,6 +60,7 @@ export default function StationOrders() {
   const [err, setErr] = useState('')
   const [msg, setMsg] = useState('')
   const [copied, setCopied] = useState(false)
+  const [depot, setDepot] = useState<{ date: string | null; qty: Map<string, number> }>({ date: null, qty: new Map() })
 
   const link = `${window.location.origin}${window.location.pathname}#order`
 
@@ -87,7 +88,17 @@ export default function StationOrders() {
       .select('id, order_id, mat_code, qty_req, qty, class_fix, stock_pcs, spd, doh_before, doh_after, items(template_descr, desc_th, uom, exclude_from_template)')
       .in('order_id', list.map((x) => x.id)).order('id')
     if (l.error) { setErr(l.error.message); return }
-    setLines((l.data ?? []) as unknown as Line[])
+    const ls = (l.data ?? []) as unknown as Line[]
+    setLines(ls)
+    // ของในคลังจากไฟล์ WMS ล่าสุด ไว้ดูตอนแก้จำนวน
+    const last = await supabase.from('depot_stock').select('snapshot_date')
+      .order('snapshot_date', { ascending: false }).limit(1)
+    const dd = (last.data?.[0] as { snapshot_date: string } | undefined)?.snapshot_date ?? null
+    if (dd) {
+      const ds = await supabase.from('depot_stock').select('mat_code, qty_pcs')
+        .eq('snapshot_date', dd).in('mat_code', [...new Set(ls.map((x) => x.mat_code))])
+      setDepot({ date: dd, qty: new Map(((ds.data ?? []) as { mat_code: string; qty_pcs: number }[]).map((r) => [r.mat_code, r.qty_pcs])) })
+    } else setDepot({ date: null, qty: new Map() })
     if (tab === 'รอเปิดPO') setOpen(new Set(list.map((x) => x.id)))
   }
 
@@ -386,7 +397,9 @@ export default function StationOrders() {
                                 <tr>
                                   <th>สินค้า</th><th>คลาส</th>
                                   <th className="num">คงเหลือ</th><th className="num">ขาย/วัน</th>
-                                  <th className="num">DOH ก่อน</th><th className="num">สถานีสั่ง</th>
+                                  <th className="num">DOH ก่อน</th>
+                                  <th className="num" title={depot.date ? `WMS ณ ${depot.date}` : 'ยังไม่มีไฟล์ WMS'}>คลังมี</th>
+                                  <th className="num">สถานีสั่ง</th>
                                   <th className="num">{editable ? 'ส่งจริง' : 'ส่ง'}</th><th className="num">DOH หลังส่ง</th>
                                 </tr>
                               </thead>
@@ -401,6 +414,14 @@ export default function StationOrders() {
                                       <td className="num">{n0(l.stock_pcs)}</td>
                                       <td className="num">{n1(l.spd)}</td>
                                       <td className="num">{l.doh_before === null ? 'ไม่มียอดขาย' : n1(l.doh_before)}</td>
+                                      <td className="num">
+                                        {depot.date === null ? '—' : (() => {
+                                          const dq = depot.qty.get(l.mat_code)
+                                          if (dq === undefined) return <span className="hint" style={{ margin: 0 }}>ไม่มีในไฟล์</span>
+                                          if (dq <= 0) return <span className="tag alarm">หมด</span>
+                                          return <span className={l.qty > dq ? 'so-short' : undefined}>{n0(dq)}</span>
+                                        })()}
+                                      </td>
                                       <td className="num">{n0(l.qty_req)}</td>
                                       <td className="num">
                                         {editable ? (
