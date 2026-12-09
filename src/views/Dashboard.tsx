@@ -59,9 +59,15 @@ const FILE_LABEL: Record<string, string> = {
   power_bi: 'สต็อกสาขา', trips: 'เที่ยวรถ', me2n: 'ME2N', wms: 'สต็อกคลัง',
 }
 
-export default function Dashboard({ go }: {
+/** exec = โหมดแดชบอร์ดผู้บริหาร (ลิงก์ไม่ล็อกอิน): ดึงข้อมูลผ่านฟังก์ชัน ex_* พร้อมรหัสลิงก์
+ *  ปุ่มที่พาไปหน้าหลังบ้านถูกซ่อน · go('shortage' / 'transfer' / 'excess') กลายเป็นป๊อปอัป */
+export default function Dashboard({ go, exec }: {
   go: (tab: string, preset?: { kind?: string; name?: string }) => void
+  exec?: { key: string }
 }) {
+  const rpc = (name: string, args: Record<string, unknown> = {}) =>
+    exec ? supabase.rpc(`ex_${name === 'dashboard_summary' ? 'dashboard' : name}`, { p_key: exec.key, ...args })
+      : supabase.rpc(name, args)
   const [d, setD] = useState<Sum | null>(null)
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(true)
@@ -73,7 +79,7 @@ export default function Dashboard({ go }: {
   const [unit, setUnit] = useState<'l' | 'pcs'>('l')
 
   useEffect(() => {
-    supabase.rpc('dashboard_summary').then(({ data, error }) => {
+    rpc('dashboard_summary').then(({ data, error }) => {
       if (error) setErr(error.message)
       else setD((data as Sum) ?? { ready: false })
       setBusy(false)
@@ -81,16 +87,16 @@ export default function Dashboard({ go }: {
   }, [])
 
   useEffect(() => {
-    supabase.rpc('kpi_history', { p_days: range }).then(({ data }) => {
+    rpc('kpi_history', { p_days: range }).then(({ data }) => {
       if (Array.isArray(data)) setHist(data as Hist[])
     })
-    supabase.rpc('sales_history', { p_days: range }).then(({ data }) => {
+    rpc('sales_history', { p_days: range }).then(({ data }) => {
       if (Array.isArray(data)) setSales(data as Sales[])
     })
   }, [range])
 
   useEffect(() => {
-    supabase.rpc('sales_by_item', { p_limit: 8 }).then(({ data }) => {
+    rpc('sales_by_item', { p_limit: 8 }).then(({ data }) => {
       if (Array.isArray(data)) setItems(data as ItemSales[])
     })
   }, [])
@@ -104,9 +110,11 @@ export default function Dashboard({ go }: {
         <h3>โหลดข้อมูลไม่สำเร็จ</h3>
         <p className="hint">ฐานข้อมูลตอบกลับมาว่า</p>
         <div className="note bad" style={{ whiteSpace: 'pre-wrap' }}>{err}</div>
-        <p className="hint" style={{ marginTop: 14, marginBottom: 0 }}>
-          ถ้าขึ้นว่าไม่รู้จักฟังก์ชันหรือ view แปลว่ายังรัน migration ไม่ครบ
-        </p>
+        {!exec && (
+          <p className="hint" style={{ marginTop: 14, marginBottom: 0 }}>
+            ถ้าขึ้นว่าไม่รู้จักฟังก์ชันหรือ view แปลว่ายังรัน migration ไม่ครบ
+          </p>
+        )}
       </div>
     </>
   )
@@ -120,7 +128,7 @@ export default function Dashboard({ go }: {
         <p className="hint">
           นำเข้าข้อมูลตั้งต้นก่อน แล้วตามด้วยไฟล์ประจำรอบ จากนั้นค่อยกดคำนวณ
         </p>
-        <button className="btn" onClick={() => go('import')}>ไปหน้านำเข้าข้อมูล</button>
+        {!exec && <button className="btn" onClick={() => go('import')}>ไปหน้านำเข้าข้อมูล</button>}
       </div>
     </>
   )
@@ -170,25 +178,35 @@ export default function Dashboard({ go }: {
     <>
       <div className="page-head">
         <div className="ph-left">
-          <button className="iconbtn round" title="ไปหน้าคำนวณ"
-            onClick={() => go('run')}>
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
-              <path d="M5 12h14M13 6l6 6-6 6" stroke="currentColor"
-                strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          </button>
+          {!exec && (
+            <button className="iconbtn round" title="ไปหน้าคำนวณ"
+              onClick={() => go('run')}>
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
+                <path d="M5 12h14M13 6l6 6-6 6" stroke="currentColor"
+                  strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </button>
+          )}
           <div>
-            <h2>ภาพรวม</h2>
+            <h2>{exec ? 'แดชบอร์ดผู้บริหาร' : 'ภาพรวม'}</h2>
             <p className="lede" style={{ margin: 0 }}>
               ข้อมูล ณ {d.snapshot_date} · {k.stations} สาขา ·
               Class A {Number(k.lines ?? 0).toLocaleString()} บรรทัด
             </p>
           </div>
         </div>
-        <div className="ph-right">
-          <button className="btn ghost" onClick={() => go('kpi')}>ดู KPI ย้อนหลัง</button>
-          <button className="btn" onClick={() => go('run')}>คำนวณยอดเติม</button>
-        </div>
+        {exec ? (
+          <div className="ph-right">
+            <span className={`tag ${stale.length ? 'oil' : 'ok'}`} title="วันที่ของไฟล์สต็อกสาขา (POWER_BI) ล่าสุด">
+              ข้อมูล ณ {d.snapshot_date}
+            </span>
+          </div>
+        ) : (
+          <div className="ph-right">
+            <button className="btn ghost" onClick={() => go('kpi')}>ดู KPI ย้อนหลัง</button>
+            <button className="btn" onClick={() => go('run')}>คำนวณยอดเติม</button>
+          </div>
+        )}
       </div>
 
       <dl className="stats">
@@ -261,7 +279,9 @@ export default function Dashboard({ go }: {
           </div>
         </div>
 
-        <div className="stat">
+        <div className="stat" style={exec ? { cursor: 'pointer' } : undefined}
+          onClick={exec ? () => go('excess') : undefined}
+          title={exec ? 'ดูรายสาขาที่ของเกินเพดาน' : undefined}>
           <dt>
             ของเกินเพดาน
             <span className="ico blue">
@@ -278,8 +298,10 @@ export default function Dashboard({ go }: {
           </dd>
           <div className="stat-foot">
             <span className="target">เกินเพดาน {target} วัน</span>
-            <span className="go" onClick={(e) => { e.stopPropagation(); go('transfer') }}
-              style={{ cursor: 'pointer' }}>โอนเกลี่ย →</span>
+            {exec ? <span className="go">ดูรายละเอียด →</span> : (
+              <span className="go" onClick={(e) => { e.stopPropagation(); go('transfer') }}
+                style={{ cursor: 'pointer' }}>โอนเกลี่ย →</span>
+            )}
           </div>
         </div>
       </dl>
@@ -451,9 +473,12 @@ export default function Dashboard({ go }: {
       {todo.length > 0 && (
         <div className="card panel-dark">
           <h3>ต้องจัดการวันนี้</h3>
-          <p className="hint">กดที่รายการเพื่อไปหน้าที่เกี่ยวข้อง</p>
+          <p className="hint">{exec ? 'งานที่ทีมคลังกำลังตามอยู่' : 'กดที่รายการเพื่อไปหน้าที่เกี่ยวข้อง'}</p>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {todo.map((t, i) => (
+            {exec && todo.map((t, i) => (
+              <div key={i} className={`note ${t.level === 'bad' ? 'bad' : ''}`} style={{ margin: 0 }}>{t.text}</div>
+            ))}
+            {!exec && todo.map((t, i) => (
               <button key={i} onClick={() => go(t.tab)}
                 className={`note ${t.level === 'bad' ? 'bad' : ''}`}
                 style={{
@@ -485,12 +510,12 @@ export default function Dashboard({ go }: {
               {d.last_run.exported ? 'ออกไฟล์แล้ว' : 'ยังไม่ได้ออกไฟล์'}
             </span>
             <span style={{ flex: 1 }} />
-            <button className="btn ghost" onClick={() => go('run')}>ไปหน้าคำนวณ</button>
+            {!exec && <button className="btn ghost" onClick={() => go('run')}>ไปหน้าคำนวณ</button>}
           </div>
         ) : (
           <div className="row">
             <span style={{ color: 'var(--ink-3)' }}>ยังไม่เคยคำนวณ</span>
-            <button className="btn" onClick={() => go('run')}>เริ่มคำนวณ</button>
+            {!exec && <button className="btn" onClick={() => go('run')}>เริ่มคำนวณ</button>}
           </div>
         )}
       </div>
@@ -531,8 +556,10 @@ export default function Dashboard({ go }: {
           <table>
             <tbody>
               {(d.top_excess ?? []).map((x) => (
-                <tr key={x.name}>
-                  <td>{x.name}</td>
+                <tr key={x.name} style={exec ? { cursor: 'pointer' } : undefined}
+                  onClick={exec ? () => go('excess', { name: x.name }) : undefined}
+                  title={exec ? 'ดูว่าเกินที่สาขาไหนบ้าง' : undefined}>
+                  <td>{x.name}{exec && <span style={{ color: 'var(--ink-3)', fontSize: 12 }}> · {x.lines} สาขา →</span>}</td>
                   <td className="num" style={{ width: 110, color: 'var(--oil)' }}>
                     <strong>{Number(x.liters).toLocaleString()}</strong>
                     <span style={{ color: 'var(--ink-3)', fontSize: 12 }}> ล.</span>
@@ -541,8 +568,8 @@ export default function Dashboard({ go }: {
               ))}
             </tbody>
           </table>
-          <button className="btn ghost" style={{ marginTop: 14 }} onClick={() => go('transfer')}>
-            ไปหน้าโอนเกลี่ย
+          <button className="btn ghost" style={{ marginTop: 14 }} onClick={() => go(exec ? 'excess' : 'transfer')}>
+            {exec ? 'ดูของเกินทุกสาขา' : 'ไปหน้าโอนเกลี่ย'}
           </button>
         </div>
 
@@ -611,10 +638,66 @@ export default function Dashboard({ go }: {
         </div>
         {stale.length > 0 && (
           <div className="note" style={{ marginTop: 14 }}>
-            มี {stale.length} ไฟล์ที่เก่าเกิน 1 วัน — อัปใหม่ก่อนคำนวณเพื่อความแม่นยำ
+            มี {stale.length} ไฟล์ที่เก่าเกิน 1 วัน — {exec ? 'ตัวเลขที่มาจากไฟล์นั้นอาจยังไม่อัปเดต' : 'อัปใหม่ก่อนคำนวณเพื่อความแม่นยำ'}
           </div>
         )}
       </div>
+
+      {!exec && <ExecLink />}
     </>
+  )
+}
+
+/** ลิงก์แดชบอร์ดผู้บริหาร — คัดลอกส่งให้ผู้บริหาร · แอดมินเปลี่ยนรหัสได้ (ลิงก์เก่าใช้ไม่ได้ทันที) */
+function ExecLink() {
+  const [key, setKey] = useState<string | null>(null)
+  const [copied, setCopied] = useState(false)
+  const [sure, setSure] = useState(false)
+  const [err, setErr] = useState('')
+
+  useEffect(() => {
+    // ยังไม่ได้รัน migration_74 ก็แค่ไม่แสดงการ์ดนี้
+    supabase.rpc('ex_link_key').then(({ data }) => { if (typeof data === 'string') setKey(data) })
+  }, [])
+  if (!key) return null
+
+  const link = `${window.location.origin}${window.location.pathname}#exec=${key}`
+  async function copy() {
+    try { await navigator.clipboard.writeText(link); setCopied(true); setTimeout(() => setCopied(false), 1600) }
+    catch { setErr('คัดลอกไม่ได้ — เลือกข้อความลิงก์แล้วคัดลอกเอง') }
+  }
+  async function reset() {
+    const { data, error } = await supabase.rpc('ex_link_reset')
+    setSure(false)
+    if (error) { setErr(error.message); return }
+    setKey(data as string); setErr('')
+  }
+
+  return (
+    <div className="card" style={{ marginTop: 18 }}>
+      <div className="spread" style={{ flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
+        <div style={{ minWidth: 0 }}>
+          <h3 style={{ marginBottom: 2 }}>ลิงก์แดชบอร์ดผู้บริหาร</h3>
+          <code style={{ fontSize: 12.5, color: 'var(--ink-2)', overflowWrap: 'anywhere' }}>{link}</code>
+          <p className="hint" style={{ margin: '4px 0 0' }}>
+            เปิดดูได้โดยไม่ต้องล็อกอิน ไม่มีปุ่มเข้าหลังบ้าน · ใครได้ลิงก์ก็ดูได้ ถ้าลิงก์หลุดให้กดเปลี่ยนลิงก์
+          </p>
+          {err && <div className="note bad" style={{ marginTop: 8 }}>{err}</div>}
+        </div>
+        <div className="row" style={{ gap: 8 }}>
+          {sure ? (
+            <>
+              <button className="btn ghost" onClick={() => setSure(false)}>ไม่เปลี่ยน</button>
+              <button className="btn" style={{ background: 'var(--alarm)' }} onClick={reset}>ยืนยัน ลิงก์เก่าจะใช้ไม่ได้</button>
+            </>
+          ) : (
+            <>
+              <button className="btn ghost" onClick={() => setSure(true)}>เปลี่ยนลิงก์</button>
+              <button className="btn" onClick={copy}>{copied ? 'คัดลอกแล้ว' : 'คัดลอกลิงก์'}</button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
   )
 }
