@@ -1,0 +1,435 @@
+import { Fragment, useEffect, useMemo, useState } from 'react'
+import { supabase } from '../lib/supabase'
+import { Picker, type Option } from './ui'
+
+/* ────────────────────────────────────────────────────────────────────
+   สั่งสินค้า — หน้าสำหรับสถานี (เปิดจากลิงก์ ไม่ต้องล็อกอิน)
+   เลือกสถานี → กรอกจำนวนชิ้น → ดู DOH หลังสั่ง → สั่ง → ติดตามสถานะ
+                                                                      */
+
+interface Station { plant_code: string; branch_name: string; district: string | null; province: string | null }
+interface Item {
+  mat_code: string; item_name: string; class_fix: string | null; is_booster: boolean
+  stock_pcs: number; spd: number; sales_30: number; doh: number | null
+  pending_qty: number; snapshot_date: string
+}
+interface Near {
+  mat_code: string; plant_code: string; branch_name: string
+  stock_pcs: number; spd: number; doh: number | null; over_40: number
+}
+interface HLine { mat_code: string; item_name: string; class_fix: string | null; qty_req: number; qty: number }
+interface Hist {
+  id: number; created_at: string; status: string; po_no: string | null; po_at: string | null
+  delivered_at: string | null; note: string | null; cancel_reason: string | null; lines: HLine[] | null
+}
+
+const DOH_MAX = 40
+const KEY = 'mkdepot.order.station'
+type Filter = 'all' | 'A' | 'B' | 'C' | 'mine'
+
+const n0 = (v: number | null | undefined) => (v ?? 0).toLocaleString('th-TH', { maximumFractionDigits: 0 })
+const n1 = (v: number | null | undefined) =>
+  v === null || v === undefined ? '—' : v.toLocaleString('th-TH', { maximumFractionDigits: 1 })
+const cls = (c: string | null) => (c ? c.replace('Class ', '') : '')
+const clsKey = (c: string | null) => (c === 'Class A' ? 'a' : c === 'Class B' ? 'b' : c === 'Class C' ? 'c' : 'x')
+const when = (iso: string) => new Date(iso).toLocaleString('th-TH', {
+  day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
+})
+/** DOH หลังสั่ง · null = ไม่มียอดขาย คำนวณไม่ได้ */
+const dohAfter = (it: Item, q: number) => (it.spd > 0 ? (it.stock_pcs + q) / it.spd : null)
+const overDoh = (it: Item, q: number) => q > 0 && (it.spd <= 0 || (dohAfter(it, q) ?? 0) > DOH_MAX)
+
+const STATUS_TONE: Record<string, string> = {
+  'รอเปิดPO': 'oil', 'รอจัดส่ง': 'blue', 'จัดส่งแล้ว': 'ok', 'ยกเลิก': '',
+}
+const STATUS_TEXT: Record<string, string> = {
+  'รอเปิดPO': 'รอเปิด PO', 'รอจัดส่ง': 'เปิด PO แล้ว รอจัดส่ง', 'จัดส่งแล้ว': 'จัดส่งเสร็จ', 'ยกเลิก': 'ยกเลิก',
+}
+
+function load(): string {
+  try { return localStorage.getItem(KEY) ?? '' } catch { return '' }
+}
+function save(v: string) {
+  try { localStorage.setItem(KEY, v) } catch { /* เบราว์เซอร์ไม่ให้เก็บ ก็ไม่เป็นไร */ }
+}
+
+export default function StationOrder() {
+  const [stations, setStations] = useState<Station[]>([])
+  const [plant, setPlant] = useState(load)
+  const [items, setItems] = useState<Item[]>([])
+  const [qty, setQty] = useState<Record<string, number>>({})
+  const [note, setNote] = useState('')
+  const [filter, setFilter] = useState<Filter>('all')
+  const [q, setQ] = useState('')
+  const [near, setNear] = useState<Near[]>([])
+  const [hist, setHist] = useState<Hist[]>([])
+  const [confirm, setConfirm] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const [msg, setMsg] = useState('')
+
+  useEffect(() => {
+    void supabase.rpc('so_station_list').then(({ data, error }) => {
+      if (error) { setErr(error.message); return }
+      setStations((data ?? []) as Station[])
+    })
+  }, [])
+
+  useEffect(() => {
+    if (!plant) return
+    save(plant)
+    setQty({}); setNote(''); setMsg(''); setErr(''); setNear([])
+    void loadStation(plant)
+  }, [plant])
+
+  async function loadStation(p: string) {
+    const [it, h] = await Promise.all([
+      supabase.rpc('so_station_items', { p_plant: p }),
+      supabase.rpc('so_history', { p_plant: p }),
+    ])
+    if (it.error) { setErr(it.error.message); return }
+    setItems((it.data ?? []) as Item[])
+    setHist((h.data ?? []) as Hist[])
+  }
+
+  const options = useMemo<Option[]>(() => stations.map((s) => ({
+    value: s.plant_code, label: s.branch_name, sub: s.district ?? s.plant_code,
+  })), [stations])
+  const station = stations.find((s) => s.plant_code === plant)
+
+  const picked = useMemo(() => items.filter((it) => (qty[it.mat_code] ?? 0) > 0), [items, qty])
+  const pickedKey = picked.map((p) => p.mat_code).sort().join(',')
+
+  // สถานีในอำเภอเดียวกันที่มีของเกิน — ดึงใหม่เมื่อรายการที่กรอกเปลี่ยน
+  useEffect(() => {
+    if (!plant || !pickedKey) { setNear([]); return }
+    const t = setTimeout(() => {
+      void supabase.rpc('so_nearby', { p_plant: plant, p_mats: pickedKey.split(',') })
+        .then(({ data }) => setNear((data ?? []) as Near[]))
+    }, 500)
+    return () => clearTimeout(t)
+  }, [plant, pickedKey])
+
+  const shown = useMemo(() => {
+    const t = q.trim().toLowerCase()
+    return items.filter((it) => {
+      if (filter === 'mine' && !(qty[it.mat_code] > 0)) return false
+      if (filter !== 'all' && filter !== 'mine' && cls(it.class_fix) !== filter) return false
+      if (t && !`${it.item_name} ${it.mat_code}`.toLowerCase().includes(t)) return false
+      return true
+    })
+  }, [items, filter, q, qty])
+
+  const count = (c: string) => items.filter((it) => cls(it.class_fix) === c).length
+  const total = picked.reduce((s, it) => s + (qty[it.mat_code] ?? 0), 0)
+  const warnDoh = picked.filter((it) => overDoh(it, qty[it.mat_code]))
+  const warnC = picked.filter((it) => it.class_fix === 'Class C')
+
+  function setLine(mat: string, v: string) {
+    const n = Math.max(0, Math.min(100000, Math.floor(Number(v.replace(/[^\d]/g, '')) || 0)))
+    setQty((cur) => ({ ...cur, [mat]: n }))
+  }
+
+  async function submit() {
+    setBusy(true); setErr('')
+    const lines = picked.map((it) => ({ mat_code: it.mat_code, qty: qty[it.mat_code] }))
+    const { data, error } = await supabase.rpc('so_submit', { p_plant: plant, p_lines: lines, p_note: note })
+    setBusy(false); setConfirm(false)
+    if (error) { setErr(error.message); return }
+    setMsg(`ส่งใบสั่งเลขที่ ${data} แล้ว · ${picked.length} รายการ ${n0(total)} ชิ้น — ดูสถานะได้ที่ประวัติการสั่งด้านล่าง`)
+    setQty({}); setNote('')
+    await loadStation(plant)
+  }
+
+  const nearBy = useMemo(() => {
+    const m = new Map<string, Near[]>()
+    near.forEach((n) => m.set(n.mat_code, [...(m.get(n.mat_code) ?? []), n]))
+    return m
+  }, [near])
+
+  return (
+    <div className="so-wrap">
+      <header className="so-head">
+        <div className="row" style={{ gap: 12 }}>
+          <span className="logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
+              <path d="M4 17V9m0 0 8-5 8 5m-16 0 8 5 8-5m0 0v8m-8 5v-8" stroke="currentColor"
+                strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </span>
+          <div>
+            <h2 style={{ margin: 0 }}>สั่งสินค้า</h2>
+            <div className="hint" style={{ margin: 0 }}>คลังแม่กลอง · สำหรับสถานี</div>
+          </div>
+        </div>
+        <div className="so-pick">
+          <span className="hint" style={{ margin: 0 }}>สถานี</span>
+          <Picker options={options} value={plant} onChange={setPlant} width={340}
+            placeholder="พิมพ์ชื่อหรือรหัสสถานี" />
+        </div>
+      </header>
+
+      {err && <div className="note bad" style={{ marginBottom: 12 }}>{err}</div>}
+      {msg && <div className="note good" style={{ marginBottom: 12 }}>{msg}</div>}
+
+      {!plant && (
+        <div className="card so-empty">
+          <h3>เลือกสถานีก่อน</h3>
+          <p className="hint" style={{ margin: 0 }}>พิมพ์ชื่อสถานีหรือรหัสในช่องด้านบน แล้วเลือกจากรายการ</p>
+        </div>
+      )}
+
+      {plant && station && (
+        <>
+          <div className="card">
+            <div className="spread" style={{ flexWrap: 'wrap', gap: 12 }}>
+              <div>
+                <h3 style={{ marginBottom: 2 }}>{station.branch_name}</h3>
+                <p className="hint" style={{ margin: 0 }}>
+                  {station.plant_code}{station.district ? ` · ${station.district}` : ''}
+                  {items[0] ? ` · สต็อก ณ ${items[0].snapshot_date}` : ''}
+                </p>
+              </div>
+              <div className="row so-legend">
+                <span className="so-cls a">A</span><span className="hint" style={{ margin: 0 }}>ขายดี</span>
+                <span className="so-cls b">B</span><span className="hint" style={{ margin: 0 }}>ปานกลาง</span>
+                <span className="so-cls c">C</span><span className="hint" style={{ margin: 0 }}>ขายน้อย งดสั่ง</span>
+              </div>
+            </div>
+
+            <div className="row" style={{ marginTop: 16, gap: 8 }}>
+              {([['all', `ทั้งหมด ${items.length}`], ['A', `A ${count('A')}`], ['B', `B ${count('B')}`],
+                ['C', `C ${count('C')}`], ['mine', `ที่กรอก ${picked.length}`]] as [Filter, string][])
+                .map(([k, l]) => (
+                  <button key={k} className={`btn ${filter === k ? '' : 'ghost'}`}
+                    style={{ padding: '7px 16px' }} onClick={() => setFilter(k)}>{l}</button>
+                ))}
+              <input type="search" placeholder="ค้นหาสินค้า" value={q}
+                onChange={(e) => setQ(e.target.value)} style={{ flex: 1, minWidth: 180 }} />
+            </div>
+          </div>
+
+          <div className="tw so-table" style={{ maxHeight: 'none' }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>สินค้า</th>
+                  <th>คลาส</th>
+                  <th className="num">คงเหลือ</th>
+                  <th className="num">ขาย 30 วัน</th>
+                  <th className="num">DOH ตอนนี้</th>
+                  <th className="num" style={{ width: 130 }}>สั่ง (ชิ้น)</th>
+                  <th className="num">DOH หลังสั่ง</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shown.map((it) => {
+                  const v = qty[it.mat_code] ?? 0
+                  const after = v > 0 ? dohAfter(it, v) : null
+                  const over = overDoh(it, v)
+                  return (
+                    <tr key={it.mat_code} className={`so-row ${clsKey(it.class_fix)}${v > 0 ? ' on' : ''}`}>
+                      <td>
+                        <div className="so-name">{it.item_name}</div>
+                        <div className="hint" style={{ margin: 0 }}>
+                          {it.mat_code}
+                          {it.pending_qty > 0 && <span className="tag" style={{ marginLeft: 8 }}>สั่งไว้แล้ว {n0(it.pending_qty)}</span>}
+                        </div>
+                      </td>
+                      <td><span className={`so-cls ${clsKey(it.class_fix)}`}>{cls(it.class_fix) || '—'}</span></td>
+                      <td className="num">{n0(it.stock_pcs)}</td>
+                      <td className="num">{n0(it.sales_30)}</td>
+                      <td className="num">{it.doh === null ? <span className="hint" style={{ margin: 0 }}>ไม่มียอดขาย</span> : n1(it.doh)}</td>
+                      <td className="num">
+                        <input className="so-qty" inputMode="numeric" aria-label={`จำนวนสั่ง ${it.item_name}`}
+                          value={v || ''} placeholder="0" onChange={(e) => setLine(it.mat_code, e.target.value)} />
+                      </td>
+                      <td className="num">
+                        {v > 0 ? (
+                          <span className={`so-after${over ? ' over' : ''}`}>
+                            {after === null ? 'ไม่มียอดขาย' : `${n1(after)} วัน`}
+                          </span>
+                        ) : '—'}
+                      </td>
+                    </tr>
+                  )
+                })}
+                {shown.length === 0 && (
+                  <tr><td colSpan={7} className="hint" style={{ textAlign: 'center', padding: 24 }}>ไม่มีสินค้าที่ตรง</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {picked.length > 0 && (
+            <div className="so-bar" role="region" aria-label="สรุปที่จะสั่ง">
+              <div>
+                <strong>{picked.length}</strong> รายการ · <strong>{n0(total)}</strong> ชิ้น
+                {warnDoh.length > 0 && <span className="tag alarm" style={{ marginLeft: 8 }}>DOH เกิน {DOH_MAX} วัน {warnDoh.length}</span>}
+                {warnC.length > 0 && <span className="tag alarm" style={{ marginLeft: 8 }}>Class C {warnC.length}</span>}
+              </div>
+              <button className="btn" disabled={busy} onClick={() => setConfirm(true)}>สั่งสินค้า</button>
+            </div>
+          )}
+
+          {picked.length > 0 && (
+            <div className="card" style={{ marginTop: 14 }}>
+              <h3>สถานีใกล้เคียงที่มีของเกิน</h3>
+              <p className="hint">
+                สถานีในอำเภอเดียวกันที่สินค้าตัวนั้นมี DOH เกิน {DOH_MAX} วัน — ไว้ประสานขอโอนกันเองได้ (ข้อมูลอย่างเดียว)
+              </p>
+              {picked.map((it) => {
+                const list = nearBy.get(it.mat_code) ?? []
+                return (
+                  <details key={it.mat_code} className="so-near">
+                    <summary>
+                      <span>{it.item_name}</span>
+                      <span className={`tag ${list.length ? 'ok' : ''}`}>
+                        {list.length ? `${list.length} สถานี` : 'ไม่มี'}
+                      </span>
+                    </summary>
+                    {list.length > 0 && (
+                      <table>
+                        <thead>
+                          <tr><th>สถานี</th><th className="num">คงเหลือ</th><th className="num">ขาย/วัน</th>
+                            <th className="num">DOH</th><th className="num">เกิน 40 วันประมาณ</th></tr>
+                        </thead>
+                        <tbody>
+                          {list.map((n) => (
+                            <tr key={n.plant_code}>
+                              <td>{n.branch_name}</td>
+                              <td className="num">{n0(n.stock_pcs)}</td>
+                              <td className="num">{n1(n.spd)}</td>
+                              <td className="num">{n.doh === null ? 'ไม่มียอดขาย' : n1(n.doh)}</td>
+                              <td className="num"><strong>{n0(n.over_40)}</strong> ชิ้น</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </details>
+                )
+              })}
+            </div>
+          )}
+
+          <div className="card">
+            <label htmlFor="so-note"><strong>หมายเหตุ</strong> <span className="hint">(ไม่ใส่ก็ได้)</span></label>
+            <textarea id="so-note" rows={2} maxLength={500} value={note}
+              placeholder="เช่น ต้องการด่วนก่อนวันศุกร์" onChange={(e) => setNote(e.target.value)} />
+            <div className="spread" style={{ alignItems: 'center', marginTop: 12, flexWrap: 'wrap', gap: 12 }}>
+              <div>
+                <strong>{picked.length}</strong> รายการ · <strong>{n0(total)}</strong> ชิ้น
+                {warnDoh.length > 0 && <span className="tag alarm" style={{ marginLeft: 8 }}>DOH เกิน {DOH_MAX} วัน {warnDoh.length}</span>}
+                {warnC.length > 0 && <span className="tag alarm" style={{ marginLeft: 8 }}>Class C {warnC.length}</span>}
+              </div>
+              <div className="row">
+                {picked.length > 0 && <button className="btn ghost" onClick={() => setQty({})}>ล้าง</button>}
+                <button className="btn" disabled={picked.length === 0 || busy} onClick={() => setConfirm(true)}>
+                  สั่งสินค้า
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="card">
+            <h3>ประวัติการสั่ง</h3>
+            <p className="hint">90 วันล่าสุด · เปิด PO แล้วเกิน 7 วันจะเปลี่ยนเป็นจัดส่งเสร็จเอง</p>
+            {hist.length === 0 ? <div className="note">ยังไม่เคยสั่ง</div> : (
+              <div className="tw" style={{ maxHeight: '50vh' }}>
+                <table>
+                  <thead>
+                    <tr><th>เลขที่</th><th>สั่งเมื่อ</th><th>รายการ</th><th>สถานะ</th><th>เลข PO</th></tr>
+                  </thead>
+                  <tbody>
+                    {hist.map((h) => (
+                      <tr key={h.id}>
+                        <td className="num" style={{ textAlign: 'left' }}>#{h.id}</td>
+                        <td style={{ whiteSpace: 'nowrap' }}>{when(h.created_at)}</td>
+                        <td style={{ fontSize: 12.5 }}>
+                          {(h.lines ?? []).map((l) => (
+                            <div key={l.mat_code} className="so-hline">
+                              <span><span className={`so-cls sm ${clsKey(l.class_fix)}`}>{cls(l.class_fix) || '—'}</span> {l.item_name}</span>
+                              <span>
+                                {l.qty !== l.qty_req
+                                  ? <><s className="hint">{n0(l.qty_req)}</s> → <strong>{n0(l.qty)}</strong></>
+                                  : <strong>{n0(l.qty)}</strong>} ชิ้น
+                              </span>
+                            </div>
+                          ))}
+                          {h.note && <div className="hint" style={{ margin: '4px 0 0' }}>หมายเหตุ: {h.note}</div>}
+                          {h.cancel_reason && <div style={{ color: 'var(--alarm)', marginTop: 4 }}>เหตุผลที่ยกเลิก: {h.cancel_reason}</div>}
+                        </td>
+                        <td>
+                          <span className={`tag ${STATUS_TONE[h.status] ?? ''}`}>{STATUS_TEXT[h.status] ?? h.status}</span>
+                          {h.delivered_at && h.status === 'จัดส่งแล้ว' && (
+                            <div className="hint" style={{ margin: '4px 0 0' }}>{when(h.delivered_at)}</div>
+                          )}
+                        </td>
+                        <td>{h.po_no ?? '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {confirm && (
+        <div className="so-modal" role="dialog" aria-modal="true" aria-labelledby="so-modal-title"
+          onClick={(e) => { if (e.target === e.currentTarget) setConfirm(false) }}>
+          <div className="so-dialog">
+            <h3 id="so-modal-title">ยืนยันสั่งสินค้า</h3>
+            <p style={{ margin: '0 0 12px' }}>
+              {station?.branch_name} · {picked.length} รายการ {n0(total)} ชิ้น
+            </p>
+
+            {warnDoh.length > 0 && (
+              <div className="so-warn">
+                <strong>มีจำนวน DOH เกิน อาจจะได้รับสินค้าไม่ตรงตามที่สั่ง</strong>
+                {warnDoh.map((it) => {
+                  const a = dohAfter(it, qty[it.mat_code])
+                  return (
+                    <div key={it.mat_code} className="so-hline">
+                      <span>{it.item_name}</span>
+                      <span>{a === null ? 'ไม่มียอดขาย' : `DOH ${n1(a)} วัน`}</span>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+            {warnC.length > 0 && (
+              <div className="so-warn">
+                <strong>งดสั่งสินค้า Class C อาจจะถูกตัดออกจากรายการ</strong>
+                {warnC.map((it) => (
+                  <div key={it.mat_code} className="so-hline">
+                    <span>{it.item_name}</span><span>{n0(qty[it.mat_code])} ชิ้น</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="so-list">
+              {picked.map((it) => (
+                <Fragment key={it.mat_code}>
+                  <div className="so-hline">
+                    <span><span className={`so-cls sm ${clsKey(it.class_fix)}`}>{cls(it.class_fix) || '—'}</span> {it.item_name}</span>
+                    <strong>{n0(qty[it.mat_code])} ชิ้น</strong>
+                  </div>
+                </Fragment>
+              ))}
+            </div>
+            {note.trim() && <p className="hint" style={{ margin: '10px 0 0' }}>หมายเหตุ: {note.trim()}</p>}
+
+            <div className="row" style={{ justifyContent: 'flex-end', marginTop: 18 }}>
+              <button className="btn ghost" onClick={() => setConfirm(false)}>กลับไปแก้</button>
+              <button className="btn" onClick={submit} disabled={busy}>{busy ? 'กำลังส่ง…' : 'ยืนยันสั่ง'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
