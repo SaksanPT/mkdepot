@@ -12,6 +12,8 @@ interface Item {
   mat_code: string; item_name: string; class_fix: string | null; is_booster: boolean
   stock_pcs: number; spd: number; sales_30: number; doh: number | null
   pending_qty: number; snapshot_date: string
+  /** ของในคลังจากไฟล์ WMS ล่าสุด · null = ไม่มีข้อมูล */
+  depot_qty: number | null; depot_date: string | null
 }
 interface Near {
   mat_code: string; plant_code: string; branch_name: string
@@ -124,6 +126,7 @@ export default function StationOrder() {
   const total = picked.reduce((s, it) => s + (qty[it.mat_code] ?? 0), 0)
   const warnDoh = picked.filter((it) => overDoh(it, qty[it.mat_code]))
   const warnC = picked.filter((it) => it.class_fix === 'Class C')
+  const warnDepot = picked.filter((it) => it.depot_qty !== null && qty[it.mat_code] > it.depot_qty)
 
   function setLine(mat: string, v: string) {
     const n = Math.max(0, Math.min(100000, Math.floor(Number(v.replace(/[^\d]/g, '')) || 0)))
@@ -187,7 +190,8 @@ export default function StationOrder() {
                 <h3 style={{ marginBottom: 2 }}>{station.branch_name}</h3>
                 <p className="hint" style={{ margin: 0 }}>
                   {station.plant_code}{station.district ? ` · ${station.district}` : ''}
-                  {items[0] ? ` · สต็อก ณ ${items[0].snapshot_date}` : ''}
+                  {items[0] ? ` · สต็อกสถานี ณ ${items[0].snapshot_date}` : ''}
+                  {items[0]?.depot_date ? ` · สต็อกคลัง ณ ${items[0].depot_date}` : ''}
                 </p>
               </div>
               <div className="row so-legend">
@@ -218,6 +222,7 @@ export default function StationOrder() {
                   <th className="num">คงเหลือ</th>
                   <th className="num">ขาย 30 วัน</th>
                   <th className="num">DOH ตอนนี้</th>
+                  <th className="num">คลังมี</th>
                   <th className="num" style={{ width: 130 }}>สั่ง (ชิ้น)</th>
                   <th className="num">DOH หลังสั่ง</th>
                 </tr>
@@ -241,6 +246,13 @@ export default function StationOrder() {
                       <td className="num">{n0(it.sales_30)}</td>
                       <td className="num">{it.doh === null ? <span className="hint" style={{ margin: 0 }}>ไม่มียอดขาย</span> : n1(it.doh)}</td>
                       <td className="num">
+                        {it.depot_qty === null
+                          ? <span className="hint" style={{ margin: 0 }}>—</span>
+                          : it.depot_qty <= 0
+                            ? <span className="tag alarm">หมด</span>
+                            : <span className={v > it.depot_qty ? 'so-short' : undefined}>{n0(it.depot_qty)}</span>}
+                      </td>
+                      <td className="num">
                         <input className="so-qty" inputMode="numeric" aria-label={`จำนวนสั่ง ${it.item_name}`}
                           value={v || ''} placeholder="0" onChange={(e) => setLine(it.mat_code, e.target.value)} />
                       </td>
@@ -255,7 +267,7 @@ export default function StationOrder() {
                   )
                 })}
                 {shown.length === 0 && (
-                  <tr><td colSpan={7} className="hint" style={{ textAlign: 'center', padding: 24 }}>ไม่มีสินค้าที่ตรง</td></tr>
+                  <tr><td colSpan={8} className="hint" style={{ textAlign: 'center', padding: 24 }}>ไม่มีสินค้าที่ตรง</td></tr>
                 )}
               </tbody>
             </table>
@@ -398,6 +410,17 @@ export default function StationOrder() {
                     </div>
                   )
                 })}
+              </div>
+            )}
+            {warnDepot.length > 0 && (
+              <div className="so-warn soft">
+                <strong>คลังมีไม่พอ อาจจะได้รับไม่ครบตามที่สั่ง</strong>
+                {warnDepot.map((it) => (
+                  <div key={it.mat_code} className="so-hline">
+                    <span>{it.item_name}</span>
+                    <span>สั่ง {n0(qty[it.mat_code])} · คลังมี {n0(it.depot_qty)}</span>
+                  </div>
+                ))}
               </div>
             )}
             {warnC.length > 0 && (
