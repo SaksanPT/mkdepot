@@ -2,6 +2,7 @@ import { Fragment, useEffect, useMemo, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { supabase } from '../lib/supabase'
 import { Picker, type Option } from './ui'
+import PtfOrder from './PtfOrder'
 
 /* ────────────────────────────────────────────────────────────────────
    สั่งสินค้า — หน้าสำหรับสถานี (เปิดจากลิงก์ ไม่ต้องล็อกอิน)
@@ -52,6 +53,22 @@ const STATUS_TEXT: Record<string, string> = {
 function load(): string {
   try { return localStorage.getItem(KEY) ?? '' } catch { return '' }
 }
+
+/** ประเภทผู้สั่ง: PTC OLP (สถานี มีคลาส/DOH) หรือ PTF (สั่งเป็นลัง) */
+type Seg = 'olp' | 'ptf'
+const SEG_KEY = 'mkdepot.order.seg'
+/** ลิงก์ #order-ptf / #order-olp เข้าประเภทนั้นเลย ไม่งั้นใช้ที่เคยเลือกในเครื่องนี้ */
+function loadSeg(): Seg | null {
+  const h = window.location.hash
+  if (h.startsWith('#order-ptf')) return 'ptf'
+  if (h.startsWith('#order-olp')) return 'olp'
+  try {
+    const v = localStorage.getItem(SEG_KEY)
+    if (v === 'olp' || v === 'ptf') return v
+  } catch { /* ไม่เป็นไร */ }
+  return load() ? 'olp' : null   // เคยเลือกสถานีไว้ก่อนมีปุ่มเลือกประเภท
+}
+
 function save(v: string) {
   try { localStorage.setItem(KEY, v) } catch { /* เบราว์เซอร์ไม่ให้เก็บ ก็ไม่เป็นไร */ }
 }
@@ -70,6 +87,11 @@ export default function StationOrder() {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const [msg, setMsg] = useState('')
+  /** ขั้นก่อนเลือกสถานี: เลือกประเภท → ปุ่มลอยหาย → ช่องค้นหาสถานี (เคยเลือกไว้ในเครื่องนี้ ข้ามไปเลย) */
+  const [seg, setSeg] = useState<Seg | null>(loadSeg)
+  const [stage, setStage] = useState<'seg' | 'leaving' | 'pick'>(() => (loadSeg() ? 'pick' : 'seg'))
+  /** สลับหน้าแล้ว — ไม่ต้องเล่นแอนิเมชันเปิดแผงใหญ่ซ้ำ */
+  const [moved, setMoved] = useState(false)
 
   useEffect(() => {
     void supabase.rpc('so_station_list').then(({ data, error }) => {
@@ -99,6 +121,26 @@ export default function StationOrder() {
     value: s.plant_code, label: s.branch_name, sub: s.district ?? s.plant_code,
   })), [stations])
   const station = stations.find((s) => s.plant_code === plant)
+
+  /** เลือกประเภท — ปุ่มลอยขึ้นแล้วจางหาย จากนั้นค่อยโชว์ช่องค้นหา */
+  function pickSeg(v: Seg) {
+    if (stage !== 'seg') return
+    setMoved(true)
+    try { localStorage.setItem(SEG_KEY, v) } catch { /* ไม่เป็นไร */ }
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) { setSeg(v); setStage('pick'); return }
+    setStage('leaving')
+    setTimeout(() => { setSeg(v); setStage('pick') }, 620)
+  }
+
+  /** ย้อนกลับไปเลือกประเภท (กดผิด) — ลืมสถานีที่จำไว้ในเครื่องด้วย */
+  function back() {
+    try { localStorage.removeItem(SEG_KEY); localStorage.removeItem(KEY) } catch { /* ไม่เป็นไร */ }
+    if (window.location.hash !== '#order') {
+      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#order`)
+    }
+    setPlant(''); setItems([]); setHist([]); setQty({}); setNote(''); setErr(''); setMsg('')
+    setSeg(null); setStage('seg'); setMoved(true)
+  }
 
   /** เลือกสถานี — ช่องค้นหาเลื่อนจากกลางจอไปมุมขวาบนแบบมอร์ฟ (เบราว์เซอร์ที่รองรับ) */
   function choose(v: string) {
@@ -160,8 +202,10 @@ export default function StationOrder() {
     return m
   }, [near])
 
+  if (seg === 'ptf' && stage === 'pick') return <PtfOrder onBack={back} again={moved} />
+
   return (
-    <div className="so-wrap">
+    <div className={`so-wrap${moved ? ' again' : ''}`}>
       <header className="so-head">
         <div className="row" style={{ gap: 12 }}>
           <span className="logo" aria-hidden="true">
@@ -172,7 +216,7 @@ export default function StationOrder() {
           </span>
           <div>
             <h2 style={{ margin: 0 }}>สั่งสินค้า</h2>
-            <div className="hint" style={{ margin: 0 }}>คลังแม่กลอง · สำหรับสถานี</div>
+            <div className="hint" style={{ margin: 0 }}>คลังแม่กลอง · {seg === 'olp' && stage === 'pick' ? 'สำหรับ PTC OLP' : 'สำหรับสถานี'}</div>
           </div>
         </div>
         {plant && (
@@ -182,6 +226,7 @@ export default function StationOrder() {
               <Picker options={options} value={plant} onChange={choose} width={340}
                 placeholder="พิมพ์ชื่อหรือรหัสสถานี" />
             </div>
+            <button type="button" className="btn ghost so-back-sm" onClick={back}>← เปลี่ยนประเภท</button>
           </div>
         )}
       </header>
@@ -189,8 +234,26 @@ export default function StationOrder() {
       {err && <div className="note bad" style={{ marginBottom: 12 }}>{err}</div>}
       {msg && <div className="note good" style={{ marginBottom: 12 }}>{msg}</div>}
 
-      {!plant && (
-        <section className="so-hero" aria-labelledby="so-hero-title">
+      {!plant && stage !== 'pick' && (
+        <section className={`so-hero so-seg${stage === 'leaving' ? ' leaving' : ''}`} aria-labelledby="so-seg-title">
+          <h3 id="so-seg-title">สั่งสินค้าสำหรับ</h3>
+          <p className="hint">เลือกประเภทสถานีของคุณก่อน</p>
+          <div className="so-seg-btns">
+            <button type="button" className="so-seg-btn" onClick={() => pickSeg('olp')} disabled={stage === 'leaving'}>
+              <span className="so-seg-k">สำหรับ</span>
+              <span className="so-seg-v">PTC OLP</span>
+            </button>
+            <button type="button" className="so-seg-btn alt" onClick={() => pickSeg('ptf')} disabled={stage === 'leaving'}>
+              <span className="so-seg-k">สำหรับ</span>
+              <span className="so-seg-v">PTF</span>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {!plant && stage === 'pick' && seg === 'olp' && (
+        <section className="so-hero so-hero-in" aria-labelledby="so-hero-title">
+          <button type="button" className="so-back" onClick={back}>← ย้อนกลับ</button>
           <h3 id="so-hero-title">เลือกสถานีของคุณ</h3>
           <p className="hint">พิมพ์ชื่อหรือรหัสสถานี เช่น เขาย้อย หรือ S196 แล้วเลือกจากรายการ</p>
           <div className="so-picker big">
