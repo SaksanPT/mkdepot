@@ -14,6 +14,7 @@ interface Order {
   status: string; status_eff: string; note: string | null
   created_at: string; po_no: string | null; po_at: string | null
   delivered_eff: string | null; cancelled_at: string | null; cancel_reason: string | null
+  exported_at: string | null; export_count: number
 }
 interface Line {
   id: number; order_id: number; mat_code: string; qty_req: number; qty: number
@@ -213,6 +214,15 @@ export default function StationOrders() {
       }))), 'สั่งแยก')
     }
     XLSX.writeFile(wb, `PO_สถานีสั่ง_${tab}_${shipDate.replace(/-/g, '')}.xlsx`)
+
+    // จำว่าใบไหนออกไฟล์ไปแล้ว
+    const done = [...new Set(rows.map(({ o }) => o.id))]
+    const { error } = await supabase.rpc('so_mark_exported', { p_ids: done })
+    if (error) { setErr(`ออกไฟล์แล้ว แต่บันทึกสถานะ Export ไม่ได้: ${error.message}`); return }
+    const now = new Date().toISOString()
+    setOrders((os) => os.map((o) => done.includes(o.id)
+      ? { ...o, exported_at: now, export_count: (o.export_count ?? 0) + 1 } : o))
+    setMsg(`Export template แล้ว ${done.length} ใบ — ใบเหล่านี้ขึ้นป้าย "Export แล้ว"`)
   }
 
   async function copyLink() {
@@ -227,6 +237,7 @@ export default function StationOrders() {
   }, [orders, picked, byOrder])
 
   const editable = tab === 'รอเปิดPO'
+  const notExported = orders.filter((o) => !o.exported_at)
   const allPicked = orders.length > 0 && orders.every((o) => picked.has(o.id))
 
   return (
@@ -307,8 +318,19 @@ export default function StationOrders() {
             </div>
           )}
         </div>
-        {picked.size > 0 && (
-          <p className="hint" style={{ margin: '10px 0 0' }}>เลือกไว้ {sum.n} ใบ · {n0(sum.pcs)} ชิ้น</p>
+        {orders.length > 0 && tab !== 'ยกเลิก' && (
+          <div className="row" style={{ gap: 8, marginTop: 10 }}>
+            <span className="hint" style={{ margin: 0 }}>
+              Export แล้ว {orders.length - notExported.length} · ยังไม่ Export {notExported.length}
+              {picked.size > 0 && ` · เลือกไว้ ${sum.n} ใบ ${n0(sum.pcs)} ชิ้น`}
+            </span>
+            {notExported.length > 0 && (
+              <button className="btn ghost" style={{ padding: '3px 12px', fontSize: 12.5 }}
+                onClick={() => setPicked(new Set(notExported.map((o) => o.id)))}>
+                เลือกเฉพาะที่ยังไม่ Export
+              </button>
+            )}
+          </div>
         )}
 
         {orders.length === 0 ? (
@@ -351,7 +373,15 @@ export default function StationOrders() {
                         </td>
                         <td>
                           <strong>#{o.id}</strong> {o.branch_name}
-                          <div className="hint" style={{ margin: 0 }}>{o.plant_code}</div>
+                          <div className="hint" style={{ margin: 0 }}>
+                            {o.plant_code}
+                            {o.exported_at && (
+                              <span className="tag ok" style={{ marginLeft: 8 }}
+                                title={`Export ล่าสุด ${when(o.exported_at)}${o.export_count > 1 ? ` · ทั้งหมด ${o.export_count} ครั้ง` : ''}`}>
+                                Export แล้ว {when(o.exported_at)}{o.export_count > 1 ? ` ×${o.export_count}` : ''}
+                              </span>
+                            )}
+                          </div>
                           {o.note && <div style={{ fontSize: 12.5, color: 'var(--ink-2)', marginTop: 2 }}>หมายเหตุ: {o.note}</div>}
                           {o.cancel_reason && <div style={{ fontSize: 12.5, color: 'var(--alarm)', marginTop: 2 }}>ยกเลิก: {o.cancel_reason}</div>}
                         </td>
