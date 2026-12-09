@@ -1,12 +1,13 @@
 /* ══════════════════════════════════════════════════════════════════════
    ระบบเติมสินค้า — คลังแม่กลอง · ธีม Haven (เขียวเซจ)
+   โลโก้: src/assets/pt-logo.webp
 
    แนวเดียวกับ Dashboard v62: พื้นเทาอุ่น แผงใหญ่มุมโค้งมาก การ์ดขาวนวล
    เมนูเป็นแท่งขาวแคบ ไอคอนกลม ชี้แล้วกางเห็นชื่อ · ปุ่มเลือกเขียวเข้ม
    แท่งกราฟเขียวเข้มลายทแยง · การ์ดงานเอียงเล็กน้อย
 
    การเคลื่อนไหว
-     เปิดแอป   ฉากเขียวเข้มมีโลโก้กลางจอ โลโก้ลอยไปมุมซ้ายบนแล้วฉากจางหาย
+     เปิดแอป   ฉากเขียวเข้มมีโลโก้ PT กลางจอ โลโก้ลอยไปมุมซ้ายบนแล้วฉากจางหาย
      เมนู      แท่งเมนูเลื่อนเข้า ไอคอนเด้งขึ้นทีละอัน
      เนื้อหา   หัวข้อเผยจากซ้ายไปขวา การ์ดลอยขึ้นทีละใบ ป้ายเด้ง แท่งกราฟงอกขึ้น
 
@@ -101,16 +102,17 @@ body {
 body::after {
   content: ''; position: fixed; inset: 0; z-index: 9999; pointer-events: none;
   background:
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23eef6ee' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 17V9m0 0 8-5 8 5m-16 0 8 5 8-5m0 0v8m-8 5v-8'/%3E%3C/svg%3E")
-      center 46% / 64px no-repeat,
+    url('./assets/pt-logo.webp') center 46% / 92px auto no-repeat,
+    radial-gradient(circle closest-side, #fff 96%, transparent 100%) center 46% / 150px 150px no-repeat,
     radial-gradient(ellipse 70% 60% at 50% 45%, #4b6b55 0%, #2b4636 55%, #1d3024 100%);
   animation: intro 1.7s cubic-bezier(.7, 0, .2, 1) .35s forwards;
 }
 @keyframes introFade { 60% { opacity: 1; } 100% { opacity: 0; visibility: hidden; } }
+/* โลโก้กับวงกลมขาวลอยไปทับตำแหน่งโลโก้ในเมนูซ้ายบน แล้วฉากจางหาย */
 @keyframes intro {
-  0%   { background-position: center 46%, center; background-size: 64px, cover; opacity: 1; }
-  55%  { background-position: 46px 44px, center;  background-size: 30px, cover; opacity: 1; }
-  100% { background-position: 46px 44px, center;  background-size: 30px, cover; opacity: 0; visibility: hidden; }
+  0%   { background-position: center 46%, center 46%, center; background-size: 92px auto, 150px 150px, cover; opacity: 1; }
+  55%  { background-position: 52px 54px,  46px 48px,  center; background-size: 28px auto, 40px 40px,  cover; opacity: 1; }
+  100% { background-position: 52px 54px,  46px 48px,  center; background-size: 28px auto, 40px 40px,  cover; opacity: 0; visibility: hidden; }
 }
 
 /* ── โครง: แผงใหญ่ + แท่งเมนู ──────────────────────────────────── */
@@ -151,12 +153,14 @@ body::after {
   display: flex; align-items: center; gap: 12px;
   padding: 0 12px 14px; min-width: 230px;
 }
+/* โลโก้ PT บนวงกลมขาว · ไอคอนเดิมในโค้ดซ่อนไว้ ไม่ต้องแก้หน้าไหน */
 .logo {
   width: 40px; height: 40px; flex: none; border-radius: 50%;
-  background: var(--brand); color: #eef6ee;
+  background: #fff url('./assets/pt-logo.webp') center / 70% auto no-repeat;
   display: grid; place-items: center;
-  box-shadow: var(--glow);
+  box-shadow: 0 0 0 1px var(--rule), var(--sh);
 }
+.logo svg { display: none; }
 .brand-txt {
   display: flex; flex-direction: column; line-height: 1.25; white-space: nowrap;
   opacity: 0; transform: translateX(-6px); transition: opacity .2s, transform .25s;
