@@ -1,4 +1,5 @@
 /** กราฟเส้นแบบเบา ๆ วาดด้วย SVG ล้วน ไม่ต้องพึ่งไลบรารีภายนอก */
+import type { CSSProperties } from 'react'
 
 export interface Point { x: string; y: number | null }
 
@@ -54,7 +55,7 @@ export function LineChart({
   const labelEvery = Math.max(1, Math.ceil(pts.length / 7))
 
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 'auto', display: 'block' }}
+    <svg className="lc" viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 'auto', display: 'block' }}
       role="img" aria-label={`กราฟย้อนหลัง ${pts.length} วัน`}>
       <defs>
         <linearGradient id={gid} x1="0" y1="0" x2="0" y2="1">
@@ -84,10 +85,10 @@ export function LineChart({
         </>
       )}
 
-      <path d={area} fill={`url(#${gid})`} />
+      <path className="lc-area" d={area} fill={`url(#${gid})`} />
 
       {cmp.length > 1 && (
-        <path
+        <path className="lc-cmp"
           d={cmp.map((p, i) => {
             const j = pts.findIndex((q) => q.x === p.x)
             return `${i ? 'L' : 'M'}${px(j < 0 ? i : j).toFixed(1)},${py(p.y).toFixed(1)}`
@@ -95,11 +96,13 @@ export function LineChart({
           fill="none" stroke="#98938a" strokeWidth="1.8"
           strokeDasharray="6 4" strokeLinejoin="round" />
       )}
-      <path d={line} fill="none" stroke={stroke} strokeWidth="2.5"
+      {/* pathLength=1 ให้ CSS วาดเส้นจากซ้ายไปขวาได้ไม่ว่าเส้นยาวเท่าไหร่ */}
+      <path className="lc-line" d={line} pathLength={1} fill="none" stroke={stroke} strokeWidth="2.5"
         strokeLinejoin="round" strokeLinecap="round" />
 
       {pts.map((p, i) => (
-        <circle key={i} cx={px(i)} cy={py(p.y)}
+        <circle key={i} className="lc-dot" cx={px(i)} cy={py(p.y)}
+          style={{ '--i': i } as CSSProperties}
           r={i === pts.length - 1 ? 5 : 2.5}
           fill={i === pts.length - 1 ? stroke : '#fff'}
           stroke={stroke} strokeWidth="2">
