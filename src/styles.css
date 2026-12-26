@@ -1075,3 +1075,15 @@ input.so-qty:not(:placeholder-shown) { border-color: var(--brand); font-weight: 
 .ex-page { padding: 4px 6px 0; }
 .ex-dialog { width: min(1000px, 100%); }
 .ex-dialog .tw table { font-size: 13px; }
+
+/* ── ป๊อปอัปรวมใบสั่งจากสถานีเข้ารอบเติม (หน้าคำนวณ) ───────────────────── */
+.som-dialog { width: min(920px, 100%); }
+.som-list { display: flex; flex-direction: column; gap: 10px; max-height: 58vh; overflow: auto; padding-right: 4px; }
+.som-order {
+  border: 1px solid var(--rule); border-radius: 18px; padding: 12px 14px; background: var(--card);
+  opacity: .6; transition: opacity .2s, border-color .2s, background .2s;
+}
+.som-order.on { opacity: 1; border-color: var(--act-soft); background: var(--brand-l); }
+.som-lines { width: 100%; margin-top: 8px; font-size: 13px; background: var(--card); border-radius: 12px; }
+.som-lines th { font-size: 11.5px; }
+.som-lines input.so-qty { width: 76px; }
