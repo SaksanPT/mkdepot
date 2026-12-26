@@ -88,6 +88,22 @@ const COVER_OPTS = [
 
 interface Incoming { source: string; lines: number; qty: number; stations: number }
 
+/** ใบสั่งจากสถานีที่รถเข้ารอบนี้ — เด้งให้ติ๊กรวมเข้าเทมเพลต */
+interface SoLine {
+  id: number; order_id: number; mat_code: string; qty_req: number; qty: number
+  class_fix: string | null; doh_after: number | null
+  items: {
+    template_descr: string | null; desc_th: string | null; desc_en: string | null
+    uom: string | null; exclude_from_template: boolean | null
+  } | null
+}
+interface SoOrder {
+  id: number; plant_code: string; note: string | null; created_at: string
+  status: string; merged_run: string | null; lines: SoLine[]
+}
+const soName = (l: SoLine) => l.items?.template_descr ?? l.items?.desc_th ?? l.items?.desc_en ?? l.mat_code
+const SO_CLS: Record<string, string> = { 'Class A': 'ok', 'Class B': 'oil', 'Class C': 'alarm' }
+
 interface Short {
   mat_code: string; item_name: string
   requested: number; depot_stock: number; allocated: number; shortfall: number
@@ -170,6 +186,11 @@ export default function Run({ snapshotDate }: { snapshotDate: string }) {
   const [showFilter, setShowFilter] = useState(false)
   const [sortKey, setSortKey] = useState<SortKey>('none')
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
+  /** ป๊อปอัปรวมใบสั่งจากสถานี (null = ปิด) */
+  const [soPop, setSoPop] = useState<SoOrder[] | null>(null)
+  const [soPick, setSoPick] = useState<Set<number>>(new Set())
+  const [soQty, setSoQty] = useState<Record<number, string>>({})
+  const [soCount, setSoCount] = useState(0)
 
   useEffect(() => setTripDate(snapshotDate), [snapshotDate])
 
@@ -442,8 +463,93 @@ export default function Run({ snapshotDate }: { snapshotDate: string }) {
     }
   }, [mainLines])
 
-  /** ออกไฟล์ตามเทมเพลต 25 คอลัมน์ที่ใช้กับระบบจริง */
+  /** ใบสั่งจากสถานีที่ควรถามก่อนออกเทมเพลต:
+   *  ใบรอเปิด PO ของสถานีที่รถเข้ารอบนี้ + ใบที่เคยรวมเข้ารอบนี้ไปแล้ว (ดาวน์โหลดซ้ำ) */
+  async function soCandidates(): Promise<SoOrder[]> {
+    if (!runId) return []
+    const { data: dp } = await supabase.from('delivery_plan').select('plant_code').eq('trip_date', tripDate)
+    const plants = [...new Set(((dp ?? []) as { plant_code: string }[]).map((r) => r.plant_code))]
+    const cols = 'id, plant_code, note, created_at, status, merged_run'
+    const [a, b] = await Promise.all([
+      plants.length
+        ? supabase.from('station_orders').select(cols).eq('status', 'รอเปิดPO').in('plant_code', plants)
+        : Promise.resolve({ data: [], error: null }),
+      supabase.from('station_orders').select(cols).eq('merged_run', runId),
+    ])
+    // ยังไม่ได้รัน migration_76 (ไม่มีคอลัมน์ merged_run) → ไม่ถาม ออกเทมเพลตตามเดิม
+    if (a.error || b.error) return []
+    const byId = new Map<number, SoOrder>()
+    ;[...(a.data ?? []), ...(b.data ?? [])].forEach((o) => byId.set((o as SoOrder).id, { ...(o as SoOrder), lines: [] }))
+    if (!byId.size) return []
+    const { data: ls } = await supabase.from('station_order_lines')
+      .select('id, order_id, mat_code, qty_req, qty, class_fix, doh_after, items(template_descr, desc_th, desc_en, uom, exclude_from_template)')
+      .in('order_id', [...byId.keys()]).order('id')
+    ;((ls ?? []) as unknown as SoLine[]).forEach((l) => byId.get(l.order_id)?.lines.push(l))
+    const name = new Map(stOpts.map((o) => [o.value, o.label]))
+    return [...byId.values()]
+      .filter((o) => o.lines.length)
+      .sort((x, y) => (name.get(x.plant_code) ?? x.plant_code).localeCompare(name.get(y.plant_code) ?? y.plant_code, 'th') || x.id - y.id)
+  }
+
+  /** บอกไว้ข้างปุ่มดาวน์โหลดว่ามีใบสั่งจากสถานีรอรวมกี่ใบ */
+  useEffect(() => {
+    let dead = false
+    setSoCount(0)
+    if (!runId) return
+    void soCandidates().then((os) => { if (!dead) setSoCount(os.length) })
+    return () => { dead = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runId, tripDate])
+
+  /** ยอดคำนวณของสาขา+สินค้า (0 = ระบบไม่ได้เสนอ) */
+  const calcQty = useMemo(() => {
+    const m = new Map<string, number>()
+    lines.forEach((l) => m.set(`${l.plant_code}|${l.mat_code}`, l.final_pcs))
+    return m
+  }, [lines])
+
+  /** กดดาวน์โหลด — มีใบสั่งจากสถานีก็เด้งให้ติ๊กก่อน ไม่มีก็ออกไฟล์เลย */
   async function exportTemplate() {
+    if (!runId) return
+    setBusy(true)
+    const os = await soCandidates()
+    setBusy(false)
+    if (!os.length) { await buildTemplate(new Map(), [], []); return }
+    // ค่าเริ่มต้น: ติ๊กทุกใบ · ส่งจริง = ค่าที่มากกว่าระหว่างยอดคำนวณกับที่สถานีสั่ง
+    // ใบที่เคยรวมเข้ารอบนี้แล้ว ใช้ตัวเลขที่บันทึกไว้
+    const q: Record<number, string> = {}
+    os.forEach((o) => o.lines.forEach((l) => {
+      const c = calcQty.get(`${o.plant_code}|${l.mat_code}`) ?? 0
+      q[l.id] = String(o.merged_run === runId ? l.qty : Math.max(c, l.qty))
+    }))
+    setSoQty(q)
+    setSoPick(new Set(os.map((o) => o.id)))
+    setSoPop(os)
+  }
+
+  /** ยืนยันจากป๊อปอัป — skip = ไม่รวมใบสั่งจากสถานีเลย */
+  async function exportWithOrders(skip: boolean) {
+    if (!soPop) return
+    const picked = skip ? [] : soPop.filter((o) => soPick.has(o.id))
+    const merge = new Map<string, { qty: number; l: SoLine; plant: string }>()
+    const payload: { line_id: number; qty: number }[] = []
+    picked.forEach((o) => o.lines.forEach((l) => {
+      const v = Math.max(0, Math.floor(Number(soQty[l.id]) || 0))
+      payload.push({ line_id: l.id, qty: v })
+      merge.set(`${o.plant_code}|${l.mat_code}`, { qty: v, l, plant: o.plant_code })
+    }))
+    const unmerge = soPop.filter((o) => o.merged_run === runId && !picked.includes(o)).map((o) => o.id)
+    setSoPop(null)
+    await buildTemplate(merge, payload, unmerge)
+  }
+
+  /** ออกไฟล์ตามเทมเพลต 25 คอลัมน์ที่ใช้กับระบบจริง
+   *  merge = ยอดส่งจริงจากใบสั่งสถานีที่ติ๊ก (แทนยอดคำนวณของสาขา+สินค้านั้น หรือเพิ่มบรรทัดใหม่) */
+  async function buildTemplate(
+    merge: Map<string, { qty: number; l: SoLine; plant: string }>,
+    payload: { line_id: number; qty: number }[],
+    unmerge: number[],
+  ) {
     if (!runId) return
     setBusy(true)
     try {
@@ -453,7 +559,41 @@ export default function Run({ snapshotDate }: { snapshotDate: string }) {
         supabase.from('template_config').select('key, value'),
       ])
       if (error) throw new Error(error.message)
-      if (!rows?.length) { setErr('ไม่มีรายการที่ต้องส่ง'); return }
+
+      // รวมใบสั่งจากสถานี: สาขา+สินค้าที่มีในยอดคำนวณ → ใช้ยอดส่งจริงจากป๊อปอัปแทน, ที่ไม่มี → เพิ่มบรรทัด
+      type TRow = { plant_code: string; shipto_name: string; mat_code: string; item_descr: string; qty: number; uom: string | null }
+      const used = new Set<string>()
+      let all: TRow[] = ((rows ?? []) as TRow[]).map((r) => {
+        const k = `${r.plant_code}|${r.mat_code}`
+        const m = merge.get(k)
+        if (!m) return r
+        used.add(k)
+        return { ...r, qty: m.qty }
+      })
+      const extra = [...merge.entries()].filter(([k, m]) => !used.has(k) && m.qty > 0)
+      const offExtra = extra.filter(([, m]) => m.l.items?.exclude_from_template)
+      const addExtra = extra.filter(([, m]) => !m.l.items?.exclude_from_template)
+      if (addExtra.length) {
+        const shipto = new Map(all.map((r) => [r.plant_code, r.shipto_name]))
+        const need = [...new Set(addExtra.map(([, m]) => m.plant).filter((p) => !shipto.has(p)))]
+        if (need.length) {
+          const { data: st } = await supabase.from('stations').select('plant_code, shipto_name, branch_name').in('plant_code', need)
+          ;((st ?? []) as { plant_code: string; shipto_name: string | null; branch_name: string | null }[])
+            .forEach((x) => shipto.set(x.plant_code, x.shipto_name ?? x.branch_name ?? x.plant_code))
+        }
+        all = all.concat(addExtra.map(([, m]) => ({
+          plant_code: m.plant, shipto_name: shipto.get(m.plant) ?? m.plant, mat_code: m.l.mat_code,
+          item_descr: soName(m.l), qty: m.qty, uom: m.l.items?.uom ?? null,
+        })))
+      }
+      all = all.filter((r) => r.qty > 0)
+      if (!all.length && !offExtra.length) { setErr('ไม่มีรายการที่ต้องส่ง'); return }
+
+      // เรียงแบบเดิม: ตามชื่อสาขา แล้วรหัสสินค้า (PO GROUP นับตามลำดับสาขา)
+      const bname = new Map(stOpts.map((o) => [o.value, o.label]))
+      const rk = (p: string) => bname.get(p) ?? p
+      all.sort((x, y) => rk(x.plant_code).localeCompare(rk(y.plant_code), 'th')
+        || x.plant_code.localeCompare(y.plant_code) || x.mat_code.localeCompare(y.mat_code))
 
       const cfg = Object.fromEntries((cfgRows ?? []).map((c) => [c.key, c.value]))
 
@@ -463,7 +603,7 @@ export default function Run({ snapshotDate }: { snapshotDate: string }) {
 
       // PO GROUP เริ่มนับ 1 ใหม่ทุกครั้ง เรียงตามสาขา
       const groups = new Map<string, number>()
-      const out = rows.map((r) => {
+      const out = all.map((r) => {
         if (!groups.has(r.plant_code)) groups.set(r.plant_code, groups.size + 1)
         return {
           'UDC_POTYPE': cfg['UDC_POTYPE'] ?? 'ZIN3',
@@ -494,12 +634,26 @@ export default function Run({ snapshotDate }: { snapshotDate: string }) {
         }
       })
 
-      const ws = XLSX.utils.json_to_sheet(out)
       const wb = XLSX.utils.book_new()
-      XLSX.utils.book_append_sheet(wb, ws, 'template')
+      if (out.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(out), 'template')
+      // สินค้าสั่งแยกจากใบสั่งสถานี — แยกชีตเหมือนหน้าใบสั่งจากสถานี
+      if (offExtra.length) {
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(offExtra.map(([, m]) => ({
+          'วันที่ส่ง': d, 'PlantCode': m.plant, 'สาขา': rk(m.plant),
+          'รหัสสินค้า': m.l.mat_code, 'สินค้า': soName(m.l), 'จำนวน': m.qty, 'หน่วย': m.l.items?.uom ?? '',
+          'ที่มา': `ใบสั่งสถานี #${m.l.order_id}`,
+        }))), 'สั่งแยก (สถานีสั่ง)')
+      }
       XLSX.writeFile(wb, `PO_${tripDate.replace(/-/g, '')}.xlsx`)
       await supabase.from('calc_runs')
         .update({ exported_at: new Date().toISOString() }).eq('run_id', runId)
+      if (payload.length || unmerge.length) {
+        const { data: nMerged, error: mErr } = await supabase.rpc('so_merge_run', {
+          p_run: runId, p_trip: tripDate, p_lines: payload, p_unmerge: unmerge,
+        })
+        if (mErr) throw new Error(`ออกไฟล์แล้ว แต่บันทึกใบสั่งจากสถานีไม่ได้: ${mErr.message}`)
+        setSoCount((nMerged as number) ?? 0)
+      }
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
     } finally { setBusy(false) }
@@ -1155,7 +1309,12 @@ export default function Run({ snapshotDate }: { snapshotDate: string }) {
             </span>
 
             <span style={{ flex: 1 }} />
-            <button className="btn" onClick={exportTemplate} disabled={!stats.pieces}>
+            {soCount > 0 && (
+              <span className="tag blue" title="กดดาวน์โหลดแล้วจะให้ติ๊กว่าจะส่งไปกับรถรอบนี้ไหม">
+                ใบสั่งจากสถานี {soCount} ใบ
+              </span>
+            )}
+            <button className="btn" onClick={exportTemplate} disabled={(!stats.pieces && !soCount) || busy}>
               ดาวน์โหลดเทมเพลต
             </button>
           </div>
@@ -1413,6 +1572,120 @@ export default function Run({ snapshotDate }: { snapshotDate: string }) {
           </p>
         </>
       )}
+
+      {soPop && (
+        <SoMergeModal
+          orders={soPop} pick={soPick} qty={soQty} calc={calcQty} runId={runId}
+          names={new Map(stOpts.map((o) => [o.value, o.label]))}
+          onPick={setSoPick} onQty={(id, v) => setSoQty((p) => ({ ...p, [id]: v }))}
+          onCancel={() => setSoPop(null)} onSkip={() => exportWithOrders(true)} onGo={() => exportWithOrders(false)}
+        />
+      )}
     </>
+  )
+}
+
+/** ป๊อปอัป: ใบสั่งจากสถานีที่รถเข้ารอบนี้ — ติ๊กใบที่จะส่งไปกับรถ แก้จำนวนส่งจริงได้ */
+function SoMergeModal({ orders, pick, qty, calc, runId, names, onPick, onQty, onCancel, onSkip, onGo }: {
+  orders: SoOrder[]; pick: Set<number>; qty: Record<number, string>; calc: Map<string, number>
+  runId: string | null; names: Map<string, string>
+  onPick: (s: Set<number>) => void; onQty: (lineId: number, v: string) => void
+  onCancel: () => void; onSkip: () => void; onGo: () => void
+}) {
+  useEffect(() => {
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') onCancel() }
+    document.addEventListener('keydown', esc)
+    return () => document.removeEventListener('keydown', esc)
+  }, [onCancel])
+
+  const n0 = (v: number) => v.toLocaleString('th-TH')
+  const all = orders.every((o) => pick.has(o.id))
+  const sel = orders.filter((o) => pick.has(o.id))
+  const extraPcs = sel.reduce((s, o) => s + o.lines.reduce((t, l) => {
+    const v = Math.max(0, Math.floor(Number(qty[l.id]) || 0))
+    return t + Math.max(0, v - (calc.get(`${o.plant_code}|${l.mat_code}`) ?? 0))
+  }, 0), 0)
+
+  return (
+    <div className="so-modal" role="dialog" aria-modal="true" aria-labelledby="som-title"
+      onClick={(e) => { if (e.target === e.currentTarget) onCancel() }}>
+      <div className="so-dialog som-dialog">
+        <h3 id="som-title" style={{ marginBottom: 2 }}>ใบสั่งจากสถานีที่รถเข้ารอบนี้</h3>
+        <p className="hint" style={{ margin: '0 0 12px' }}>
+          ติ๊กใบที่จะส่งไปกับรถรอบนี้ · ช่อง "ส่งจริง" ตั้งไว้เป็นค่าที่มากกว่าระหว่างยอดคำนวณกับที่สถานีสั่ง แก้ได้ (0 = ไม่ส่งรายการนั้น)
+          · ใบที่ติ๊กจะเปลี่ยนเป็น "รอจัดส่ง" เลข PO "รอบเติม"
+        </p>
+        <label className="row" style={{ gap: 8, fontSize: 13, marginBottom: 8 }}>
+          <input type="checkbox" checked={all} onChange={() => onPick(all ? new Set() : new Set(orders.map((o) => o.id)))} />
+          เลือกทั้งหมด {orders.length} ใบ
+        </label>
+
+        <div className="som-list">
+          {orders.map((o) => {
+            const on = pick.has(o.id)
+            return (
+              <div key={o.id} className={`som-order${on ? ' on' : ''}`}>
+                <label className="row" style={{ gap: 10, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={on} onChange={() => {
+                    const s = new Set(pick); if (s.has(o.id)) s.delete(o.id); else s.add(o.id); onPick(s)
+                  }} />
+                  <span><strong>#{o.id}</strong> {names.get(o.plant_code) ?? o.plant_code}</span>
+                  <span className="hint" style={{ margin: 0 }}>
+                    สั่งเมื่อ {new Date(o.created_at).toLocaleString('th-TH', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                  {o.merged_run === runId && <span className="tag ok">รวมไว้แล้วในรอบนี้</span>}
+                </label>
+                {o.note && <div className="hint" style={{ margin: '2px 0 0 28px' }}>หมายเหตุ: {o.note}</div>}
+                <table className="som-lines">
+                  <thead>
+                    <tr>
+                      <th>สินค้า</th>
+                      <th className="num">ระบบคำนวณ</th>
+                      <th className="num">สถานีสั่ง</th>
+                      <th className="num">ส่งจริง</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {o.lines.map((l) => {
+                      const c = calc.get(`${o.plant_code}|${l.mat_code}`) ?? 0
+                      const v = Math.max(0, Math.floor(Number(qty[l.id]) || 0))
+                      const src = v === 0 ? 'ไม่ส่ง' : v === c && c >= l.qty ? 'ใช้ยอดคำนวณ' : v === l.qty ? 'ใช้ที่สถานีสั่ง' : 'แก้เอง'
+                      return (
+                        <tr key={l.id}>
+                          <td>
+                            {soName(l)}
+                            {l.class_fix && <span className={`tag ${SO_CLS[l.class_fix] ?? ''}`} style={{ marginLeft: 6 }}>{l.class_fix.replace('Class ', '')}</span>}
+                            {l.items?.exclude_from_template && <span className="tag" style={{ marginLeft: 6 }}>สั่งแยก</span>}
+                            <div className="hint" style={{ margin: 0 }}>{l.mat_code}{l.qty !== l.qty_req && o.merged_run !== runId ? ` · สถานีสั่ง ${l.qty_req} คลังแก้เป็น ${l.qty}` : ''}</div>
+                          </td>
+                          <td className="num">{c ? n0(c) : '—'}</td>
+                          <td className="num">{n0(o.merged_run === runId ? l.qty_req : l.qty)}</td>
+                          <td className="num">
+                            <input className="so-qty" inputMode="numeric" disabled={!on} aria-label={`ส่งจริง ${soName(l)}`}
+                              value={qty[l.id] ?? ''} onChange={(e) => onQty(l.id, e.target.value.replace(/[^\d]/g, ''))} />
+                            <div className="hint" style={{ margin: 0, fontSize: 11 }}>{on ? src : ''}</div>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )
+          })}
+        </div>
+
+        <div className="spread" style={{ marginTop: 16, flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
+          <span className="hint" style={{ margin: 0 }}>
+            รวม {sel.length} ใบ{extraPcs > 0 ? ` · เพิ่มจากยอดคำนวณ ${n0(extraPcs)} ชิ้น` : ''}
+          </span>
+          <div className="row" style={{ gap: 8 }}>
+            <button className="btn ghost" onClick={onCancel}>ยกเลิก</button>
+            <button className="btn ghost" onClick={onSkip}>ไม่รวม ดาวน์โหลดเฉพาะยอดคำนวณ</button>
+            <button className="btn" onClick={onGo}>ดาวน์โหลดเทมเพลต{sel.length ? ` (รวม ${sel.length} ใบ)` : ''}</button>
+          </div>
+        </div>
+      </div>
+    </div>
   )
 }
