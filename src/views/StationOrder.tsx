@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { supabase } from '../lib/supabase'
 import { Picker, type Option } from './ui'
@@ -21,7 +21,11 @@ interface Near {
   mat_code: string; plant_code: string; branch_name: string
   stock_pcs: number; spd: number; doh: number | null; over_40: number
 }
-interface HLine { mat_code: string; item_name: string; class_fix: string | null; qty_req: number; qty: number }
+interface HLine {
+  mat_code: string; item_name: string; class_fix: string | null; qty_req: number; qty: number
+  /** ส่งไปกับรอบเติมแล้วกี่ชิ้น · คลังตัดรายการนี้ไหม · ส่งรอบไหนบ้าง (migration_77) */
+  shipped?: number; cancelled?: boolean; trips?: { trip: string; qty: number }[] | null
+}
 interface Hist {
   id: number; created_at: string; status: string; po_no: string | null; po_at: string | null
   delivered_at: string | null; note: string | null; cancel_reason: string | null; lines: HLine[] | null
@@ -44,11 +48,13 @@ const dohAfter = (it: Item, q: number) => (it.spd > 0 ? (it.stock_pcs + q) / it.
 const overDoh = (it: Item, q: number) => q > 0 && (it.spd <= 0 || (dohAfter(it, q) ?? 0) > DOH_MAX)
 
 const STATUS_TONE: Record<string, string> = {
-  'รอเปิดPO': 'oil', 'รอจัดส่ง': 'blue', 'จัดส่งแล้ว': 'ok', 'ยกเลิก': '',
+  'รอเปิดPO': 'oil', 'ส่งบางส่วน': 'blue', 'รอจัดส่ง': 'blue', 'จัดส่งแล้ว': 'ok', 'ยกเลิก': '',
 }
 const STATUS_TEXT: Record<string, string> = {
-  'รอเปิดPO': 'รอเปิด PO', 'รอจัดส่ง': 'เปิด PO แล้ว รอจัดส่ง', 'จัดส่งแล้ว': 'จัดส่งเสร็จ', 'ยกเลิก': 'ยกเลิก',
+  'รอเปิดPO': 'รอเปิด PO', 'ส่งบางส่วน': 'ส่งบางส่วน ที่เหลือรอรอบหน้า',
+  'รอจัดส่ง': 'เปิด PO แล้ว รอจัดส่ง', 'จัดส่งแล้ว': 'จัดส่งเสร็จ', 'ยกเลิก': 'ยกเลิก',
 }
+const dm = (iso: string) => { const [, m, d] = iso.split('-'); return `${Number(d)}/${Number(m)}` }
 
 function load(): string {
   try { return localStorage.getItem(KEY) ?? '' } catch { return '' }
@@ -83,7 +89,8 @@ export default function StationOrder() {
   const [q, setQ] = useState('')
   const [near, setNear] = useState<Near[]>([])
   const [hist, setHist] = useState<Hist[]>([])
-  const [confirm, setConfirm] = useState(false)
+  /** ขั้นตอนยืนยัน: unit = ย้ำว่าสั่งเป็นชิ้น → warn = เตือน DOH เกิน / Class C / คลังไม่พอ (ถ้ามี) */
+  const [step, setStep] = useState<null | 'unit' | 'warn'>(null)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const [msg, setMsg] = useState('')
@@ -189,7 +196,7 @@ export default function StationOrder() {
     setBusy(true); setErr('')
     const lines = picked.map((it) => ({ mat_code: it.mat_code, qty: qty[it.mat_code] }))
     const { data, error } = await supabase.rpc('so_submit', { p_plant: plant, p_lines: lines, p_note: note })
-    setBusy(false); setConfirm(false)
+    setBusy(false); setStep(null)
     if (error) { setErr(error.message); return }
     setMsg(`ส่งใบสั่งเลขที่ ${data} แล้ว · ${picked.length} รายการ ${n0(total)} ชิ้น — ดูสถานะได้ที่ประวัติการสั่งด้านล่าง`)
     setQty({}); setNote('')
@@ -362,7 +369,7 @@ export default function StationOrder() {
                 {warnDoh.length > 0 && <span className="tag alarm" style={{ marginLeft: 8 }}>DOH เกิน {DOH_MAX} วัน {warnDoh.length}</span>}
                 {warnC.length > 0 && <span className="tag alarm" style={{ marginLeft: 8 }}>Class C {warnC.length}</span>}
               </div>
-              <button className="btn" disabled={busy} onClick={() => setConfirm(true)}>สั่งสินค้า</button>
+              <button className="btn" disabled={busy} onClick={() => setStep('unit')}>สั่งสินค้า</button>
             </div>
           )}
 
@@ -419,7 +426,7 @@ export default function StationOrder() {
               </div>
               <div className="row">
                 {picked.length > 0 && <button className="btn ghost" onClick={() => setQty({})}>ล้าง</button>}
-                <button className="btn" disabled={picked.length === 0 || busy} onClick={() => setConfirm(true)}>
+                <button className="btn" disabled={picked.length === 0 || busy} onClick={() => setStep('unit')}>
                   สั่งสินค้า
                 </button>
               </div>
@@ -443,11 +450,25 @@ export default function StationOrder() {
                         <td style={{ fontSize: 12.5 }}>
                           {(h.lines ?? []).map((l) => (
                             <div key={l.mat_code} className="so-hline">
-                              <span><span className={`so-cls sm ${clsKey(l.class_fix)}`}>{cls(l.class_fix) || '—'}</span> {l.item_name}</span>
-                              <span>
+                              <span style={l.cancelled && !l.shipped ? { textDecoration: 'line-through', color: 'var(--ink-3)' } : undefined}>
+                                <span className={`so-cls sm ${clsKey(l.class_fix)}`}>{cls(l.class_fix) || '—'}</span> {l.item_name}
+                              </span>
+                              <span style={{ textAlign: 'right' }}>
                                 {l.qty !== l.qty_req
                                   ? <><s className="hint">{n0(l.qty_req)}</s> → <strong>{n0(l.qty)}</strong></>
                                   : <strong>{n0(l.qty)}</strong>} ชิ้น
+                                {(l.shipped ?? 0) > 0 && (l.shipped ?? 0) < l.qty && (
+                                  <div className="hint" style={{ margin: 0 }}>
+                                    ส่งแล้ว {n0(l.shipped)}{l.trips?.length ? ` (${l.trips.map((t) => `${dm(t.trip)}: ${n0(t.qty)}`).join(', ')})` : ''}
+                                    {l.cancelled ? ' · ที่เหลือคลังตัดออก' : ` · เหลือ ${n0(l.qty - (l.shipped ?? 0))} รอรอบหน้า`}
+                                  </div>
+                                )}
+                                {(l.trips?.length ?? 0) > 1 && (l.shipped ?? 0) >= l.qty && (
+                                  <div className="hint" style={{ margin: 0 }}>
+                                    แบ่งส่ง {l.trips!.map((t) => `${dm(t.trip)}: ${n0(t.qty)}`).join(', ')}
+                                  </div>
+                                )}
+                                {l.cancelled && !l.shipped && <div style={{ color: 'var(--alarm)', fontSize: 12 }}>คลังตัดออก</div>}
                               </span>
                             </div>
                           ))}
@@ -471,68 +492,86 @@ export default function StationOrder() {
         </>
       )}
 
-      {confirm && (
+      {step && (
         <div className="so-modal" role="dialog" aria-modal="true" aria-labelledby="so-modal-title"
-          onClick={(e) => { if (e.target === e.currentTarget) setConfirm(false) }}>
-          <div className="so-dialog">
-            <h3 id="so-modal-title">ยืนยันสั่งสินค้า</h3>
-            <p style={{ margin: '0 0 12px' }}>
-              {station?.branch_name} · {picked.length} รายการ {n0(total)} ชิ้น
-            </p>
-
-            {warnDoh.length > 0 && (
-              <div className="so-warn">
-                <strong>มีจำนวน DOH เกิน อาจจะได้รับสินค้าไม่ตรงตามที่สั่ง</strong>
-                {warnDoh.map((it) => {
-                  const a = dohAfter(it, qty[it.mat_code])
-                  return (
-                    <div key={it.mat_code} className="so-hline">
-                      <span>{it.item_name}</span>
-                      <span>{a === null ? 'ไม่มียอดขาย' : `DOH ${n1(a)} วัน`}</span>
-                    </div>
-                  )
-                })}
+          onClick={(e) => { if (e.target === e.currentTarget) setStep(null) }}>
+          {step === 'unit' ? (
+            <div className="so-dialog" key="unit">
+              <h3 id="so-modal-title">ตรวจสอบก่อนสั่ง</h3>
+              <div className="so-unit">
+                <span className="so-unit-ic" aria-hidden="true">ชิ้น</span>
+                <div>
+                  <strong>สั่งเป็นจำนวน "ชิ้น" ไม่ใช่ลัง</strong>
+                  <div>ตัวเลขที่กรอกคือจำนวนขวด / แกลลอน เช่น ต้องการ 1 ลัง (12 ขวด) ให้กรอก 12</div>
+                </div>
               </div>
-            )}
-            {warnDepot.length > 0 && (
-              <div className="so-warn soft">
-                <strong>คลังมีไม่พอ อาจจะได้รับไม่ครบตามที่สั่ง</strong>
-                {warnDepot.map((it) => (
+              <p style={{ margin: '0 0 10px' }}>
+                {station?.branch_name} · {picked.length} รายการ รวม <strong>{n0(total)} ชิ้น</strong>
+              </p>
+              <div className="so-list">
+                {picked.map((it) => (
                   <div key={it.mat_code} className="so-hline">
-                    <span>{it.item_name}</span>
-                    <span>สั่ง {n0(qty[it.mat_code])} · คลังมี {n0(it.depot_qty)}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-            {warnC.length > 0 && (
-              <div className="so-warn">
-                <strong>งดสั่งสินค้า Class C อาจจะถูกตัดออกจากรายการ</strong>
-                {warnC.map((it) => (
-                  <div key={it.mat_code} className="so-hline">
-                    <span>{it.item_name}</span><span>{n0(qty[it.mat_code])} ชิ้น</span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <div className="so-list">
-              {picked.map((it) => (
-                <Fragment key={it.mat_code}>
-                  <div className="so-hline">
                     <span><span className={`so-cls sm ${clsKey(it.class_fix)}`}>{cls(it.class_fix) || '—'}</span> {it.item_name}</span>
                     <strong>{n0(qty[it.mat_code])} ชิ้น</strong>
                   </div>
-                </Fragment>
-              ))}
+                ))}
+              </div>
+              {note.trim() && <p className="hint" style={{ margin: '10px 0 0' }}>หมายเหตุ: {note.trim()}</p>}
+              <div className="row" style={{ justifyContent: 'flex-end', marginTop: 18 }}>
+                <button className="btn ghost" onClick={() => setStep(null)}>กลับไปแก้</button>
+                {warnDoh.length || warnC.length || warnDepot.length ? (
+                  <button className="btn" onClick={() => setStep('warn')}>จำนวนถูกต้อง ไปต่อ</button>
+                ) : (
+                  <button className="btn" onClick={submit} disabled={busy}>{busy ? 'กำลังส่ง…' : 'จำนวนถูกต้อง ยืนยันสั่ง'}</button>
+                )}
+              </div>
             </div>
-            {note.trim() && <p className="hint" style={{ margin: '10px 0 0' }}>หมายเหตุ: {note.trim()}</p>}
-
-            <div className="row" style={{ justifyContent: 'flex-end', marginTop: 18 }}>
-              <button className="btn ghost" onClick={() => setConfirm(false)}>กลับไปแก้</button>
-              <button className="btn" onClick={submit} disabled={busy}>{busy ? 'กำลังส่ง…' : 'ยืนยันสั่ง'}</button>
+          ) : (
+            <div className="so-dialog" key="warn">
+              <h3 id="so-modal-title">โปรดอ่านก่อนยืนยัน</h3>
+              {warnDoh.length > 0 && (
+                <div className="so-warn">
+                  <strong>มีการสั่งสินค้าเกิน {DOH_MAX} วัน</strong>
+                  <div style={{ margin: '2px 0 6px' }}>อาจจะได้รับสินค้าไม่ตรงตามที่สั่ง</div>
+                  {warnDoh.map((it) => {
+                    const a = dohAfter(it, qty[it.mat_code])
+                    return (
+                      <div key={it.mat_code} className="so-hline">
+                        <span>{it.item_name}</span>
+                        <span>{n0(qty[it.mat_code])} ชิ้น · {a === null ? 'ไม่มียอดขาย' : `พอขาย ${n1(a)} วัน`}</span>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+              {warnC.length > 0 && (
+                <div className="so-warn">
+                  <strong>มีการสั่งสินค้า Class C</strong>
+                  <div style={{ margin: '2px 0 6px' }}>อาจจะไม่ได้ตามที่สั่ง หรืออาจจะโดนตัดสินค้าส่วนนั้นออก</div>
+                  {warnC.map((it) => (
+                    <div key={it.mat_code} className="so-hline">
+                      <span><span className="so-cls sm c">C</span> {it.item_name}</span><span>{n0(qty[it.mat_code])} ชิ้น</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {warnDepot.length > 0 && (
+                <div className="so-warn soft">
+                  <strong>คลังมีไม่พอ อาจจะได้รับไม่ครบตามที่สั่ง</strong>
+                  {warnDepot.map((it) => (
+                    <div key={it.mat_code} className="so-hline">
+                      <span>{it.item_name}</span>
+                      <span>สั่ง {n0(qty[it.mat_code])} · คลังมี {n0(it.depot_qty)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="row" style={{ justifyContent: 'flex-end', marginTop: 18 }}>
+                <button className="btn ghost" onClick={() => setStep(null)}>กลับไปแก้</button>
+                <button className="btn" onClick={submit} disabled={busy}>{busy ? 'กำลังส่ง…' : 'รับทราบ ยืนยันสั่ง'}</button>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       )}
     </div>
