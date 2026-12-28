@@ -20,10 +20,14 @@ interface Line {
   id: number; order_id: number; mat_code: string; qty_req: number; qty: number
   class_fix: string | null; stock_pcs: number | null; spd: number | null
   doh_before: number | null; doh_after: number | null
+  /** ส่งไปกับรอบเติมแล้ว / คลังตัดส่วนที่เหลือ (migration_77) */
+  qty_shipped?: number; cancelled_at?: string | null
   items: { template_descr: string | null; desc_th: string | null; uom: string | null; exclude_from_template: boolean | null } | null
 }
 
 type Tab = 'รอเปิดPO' | 'รอจัดส่ง' | 'จัดส่งแล้ว' | 'ยกเลิก'
+/** จำนวนที่ยังต้องส่ง: หักที่ส่งไปกับรอบเติมแล้ว · ถูกตัด = 0 */
+const leftOf = (l: Line) => (l.cancelled_at ? 0 : Math.max(l.qty - (l.qty_shipped ?? 0), 0))
 const TABS: [Tab, string][] = [
   ['รอเปิดPO', 'รอเปิด PO'], ['รอจัดส่ง', 'รอจัดส่ง'], ['จัดส่งแล้ว', 'จัดส่งแล้ว'], ['ยกเลิก', 'ยกเลิก'],
 ]
@@ -86,7 +90,7 @@ export default function StationOrders() {
     setCounts(cc)
     if (list.length === 0) { setLines([]); return }
     const l = await supabase.from('station_order_lines')
-      .select('id, order_id, mat_code, qty_req, qty, class_fix, stock_pcs, spd, doh_before, doh_after, items(template_descr, desc_th, uom, exclude_from_template)')
+      .select('id, order_id, mat_code, qty_req, qty, class_fix, stock_pcs, spd, doh_before, doh_after, qty_shipped, cancelled_at, items(template_descr, desc_th, uom, exclude_from_template)')
       .in('order_id', list.map((x) => x.id)).order('id')
     if (l.error) { setErr(l.error.message); return }
     const ls = (l.data ?? []) as unknown as Line[]
@@ -169,7 +173,7 @@ export default function StationOrders() {
 
     const rows = sel
       .slice().sort((a, b) => a.branch_name.localeCompare(b.branch_name, 'th'))
-      .flatMap((o) => (byOrder.get(o.id) ?? []).filter((l) => l.qty > 0).map((l) => ({ o, l })))
+      .flatMap((o) => (byOrder.get(o.id) ?? []).filter((l) => leftOf(l) > 0).map((l) => ({ o, l })))
     const main = rows.filter(({ l }) => !l.items?.exclude_from_template)
     const off = rows.filter(({ l }) => l.items?.exclude_from_template)
     if (!main.length && !off.length) { setErr('ไม่มีรายการที่จำนวนมากกว่า 0'); return }
@@ -191,7 +195,7 @@ export default function StationOrders() {
         ' ': o.shipto_name,
         '*ITEM': l.mat_code,
         'Item Descr': name(l),
-        'QTY(TransferUOM)': l.qty,
+        'QTY(TransferUOM)': leftOf(l),
         'UOM': l.items?.uom ?? '',
         'UDC_FREEMARK': '',
         'SchedShipDate': d,
@@ -210,7 +214,7 @@ export default function StationOrders() {
     if (off.length) {
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(off.map(({ o, l }) => ({
         'ใบสั่ง': o.id, 'รหัสสาขา': o.plant_code, 'สาขา': o.branch_name,
-        'รหัสสินค้า': l.mat_code, 'สินค้า': name(l), 'จำนวน': l.qty, 'หน่วย': l.items?.uom ?? '',
+        'รหัสสินค้า': l.mat_code, 'สินค้า': name(l), 'จำนวน': leftOf(l), 'หน่วย': l.items?.uom ?? '',
       }))), 'สั่งแยก')
     }
     XLSX.writeFile(wb, `PO_สถานีสั่ง_${tab}_${shipDate.replace(/-/g, '')}.xlsx`)
@@ -460,6 +464,12 @@ export default function StationOrders() {
                                         ) : (
                                           <strong>{n0(l.qty)}</strong>
                                         )}
+                                        {(l.qty_shipped ?? 0) > 0 && (
+                                          <div className="hint" style={{ margin: 0, fontSize: 11 }}>
+                                            ส่งรอบเติมแล้ว {n0(l.qty_shipped)}{leftOf(l) > 0 ? ` · เหลือ ${n0(leftOf(l))}` : ''}
+                                          </div>
+                                        )}
+                                        {l.cancelled_at && <div style={{ color: 'var(--alarm)', fontSize: 11 }}>คลังตัดที่เหลือออก</div>}
                                       </td>
                                       <td className="num">
                                         {l.qty > 0
