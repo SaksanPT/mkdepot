@@ -1087,3 +1087,18 @@ input.so-qty:not(:placeholder-shown) { border-color: var(--brand); font-weight: 
 .som-lines { width: 100%; margin-top: 8px; font-size: 13px; background: var(--card); border-radius: 12px; }
 .som-lines th { font-size: 11.5px; }
 .som-lines input.so-qty { width: 76px; }
+.som-lines tr.som-cut .som-name { text-decoration: line-through; color: var(--ink-3); }
+.som-lines .som-x { padding: 4px 12px !important; font-size: 12px !important; }
+.som-lines tr.som-cut .som-x { background: var(--alarm); border-color: var(--alarm); }
+
+/* ── ป๊อปอัปย้ำ "สั่งเป็นชิ้น" (หน้าสถานีสั่ง) ───────────────────────────── */
+.so-unit {
+  display: flex; gap: 14px; align-items: center; margin: 4px 0 14px;
+  padding: 14px 16px; border-radius: 18px; background: var(--brand-l); border: 1px solid var(--act-soft);
+  font-size: 14px; line-height: 1.55;
+}
+.so-unit strong { font-size: 16px; color: var(--brand-d); }
+.so-unit-ic {
+  flex: none; width: 56px; height: 56px; border-radius: 16px; display: grid; place-items: center;
+  background: var(--brand); color: #fff; font-weight: 700; font-size: 17px;
+}
